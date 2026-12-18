@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Net;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace HyperBurnAMD;
 
@@ -265,6 +267,465 @@ public static class SubtitleProcessor
         return null;
     }
 
+    public static SubtitleDocument LoadExternalSubtitleDocument(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+            return new SubtitleDocument();
+
+        string ext = Path.GetExtension(path).ToLowerInvariant();
+        string content = ReadTextSmart(path);
+        string label = Path.GetFileName(path);
+
+        return ext switch
+        {
+            ".ass" or ".ssa" => ParseAssContent(content, label, isAssSource: true),
+            ".vtt" => ParseSrtOrVttContent(content, label, isVtt: true),
+            _ => ParseSrtOrVttContent(content, label, isVtt: false)
+        };
+    }
+
+    public static async Task<SubtitleDocument> ExtractEmbeddedSubtitleDocumentAsync(
+        string ffmpegPath, string videoPath, SubtitleTrackInfo track, string cacheDir, CancellationToken ct)
+    {
+        Directory.CreateDirectory(cacheDir);
+        string safeKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+            Encoding.UTF8.GetBytes($"{videoPath}|{File.GetLastWriteTimeUtc(videoPath).Ticks}|{track.TrackIndex}")))[..16];
+        string cachedAssPath = Path.Combine(cacheDir, $"sub_{safeKey}.ass");
+
+        if (!File.Exists(cachedAssPath) || new FileInfo(cachedAssPath).Length == 0)
+        {
+            string tmpPath = cachedAssPath + "." + Guid.NewGuid().ToString("N")[..6] + ".tmp";
+            try
+            {
+                await RunSimpleFfmpegAsync(ffmpegPath, new[]
+                {
+                    "-y", "-nostdin", "-hide_banner", "-loglevel", "error",
+                    "-i", videoPath,
+                    "-map", $"0:s:{track.TrackIndex}",
+                    "-c:s", "ass",
+                    "-f", "ass",
+                    tmpPath
+                }, cacheDir, ct);
+                File.Move(tmpPath, cachedAssPath, overwrite: true);
+            }
+            catch
+            {
+                try { if (File.Exists(tmpPath)) File.Delete(tmpPath); } catch { }
+                throw;
+            }
+        }
+
+        bool isAss = track.Codec.Equals("ass", StringComparison.OrdinalIgnoreCase) ||
+                     track.Codec.Equals("ssa", StringComparison.OrdinalIgnoreCase);
+        string content = await File.ReadAllTextAsync(cachedAssPath, Encoding.UTF8, ct);
+        return ParseAssContent(content, track.DisplayName, isAssSource: isAss);
+    }
+
+    public static SubtitleDocument ParseAssContent(string content, string sourceLabel, bool isAssSource)
+    {
+        int playResX = 1920;
+        int playResY = 1080;
+        bool hasPlayResX = false, hasPlayResY = false;
+
+        var styles = new Dictionary<string, SubtitleAssStyle>(StringComparer.OrdinalIgnoreCase);
+        var cues = new List<SubtitleCue>();
+
+        string section = "";
+        string[]? styleCols = null;
+        string[]? eventCols = null;
+
+        string normalized = content.Replace("\r\n", "\n").Replace('\r', '\n');
+        if (normalized.Length > 0 && normalized[0] == '\uFEFF')
+            normalized = normalized[1..];
+
+        foreach (string rawLine in normalized.Split('\n'))
+        {
+            string line = rawLine.Trim();
+            if (line.Length == 0 || line.StartsWith(';'))
+                continue;
+
+            if (line.StartsWith('[') && line.EndsWith(']'))
+            {
+                section = line.ToLowerInvariant();
+                continue;
+            }
+
+            if (section == "[script info]")
+            {
+                if (line.StartsWith("PlayResX:", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(line["PlayResX:".Length..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int rx) && rx > 0)
+                {
+                    playResX = rx;
+                    hasPlayResX = true;
+                }
+                else if (line.StartsWith("PlayResY:", StringComparison.OrdinalIgnoreCase) &&
+                    int.TryParse(line["PlayResY:".Length..].Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int ry) && ry > 0)
+                {
+                    playResY = ry;
+                    hasPlayResY = true;
+                }
+            }
+            else if (section == "[v4+ styles]" || section == "[v4 styles]")
+            {
+                if (line.StartsWith("Format:", StringComparison.OrdinalIgnoreCase))
+                {
+                    styleCols = line["Format:".Length..].Split(',').Select(c => c.Trim().ToLowerInvariant()).ToArray();
+                }
+                else if (line.StartsWith("Style:", StringComparison.OrdinalIgnoreCase) && styleCols != null)
+                {
+                    string[] parts = line["Style:".Length..].TrimStart().Split(',', styleCols.Length);
+                    if (parts.Length < styleCols.Length) continue;
+                    var parsed = ParseAssStyle(styleCols, parts, section == "[v4 styles]");
+                    styles[parsed.Name] = parsed;
+                }
+            }
+            else if (section == "[events]")
+            {
+                if (line.StartsWith("Format:", StringComparison.OrdinalIgnoreCase))
+                {
+                    eventCols = line["Format:".Length..].Split(',').Select(c => c.Trim().ToLowerInvariant()).ToArray();
+                }
+                else if (line.StartsWith("Dialogue:", StringComparison.OrdinalIgnoreCase))
+                {
+                    string[] cols = eventCols ?? new[] { "layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text" };
+                    int textIdx = Array.IndexOf(cols, "text");
+                    if (textIdx < 0) textIdx = cols.Length - 1;
+
+                    string[] parts = line["Dialogue:".Length..].TrimStart().Split(',', cols.Length);
+                    if (parts.Length <= textIdx) continue;
+
+                    int startIdx = Array.IndexOf(cols, "start");
+                    int endIdx = Array.IndexOf(cols, "end");
+                    int styleIdx = Array.IndexOf(cols, "style");
+                    if (startIdx < 0) startIdx = 1;
+                    if (endIdx < 0) endIdx = 2;
+                    if (styleIdx < 0) styleIdx = 3;
+
+                    if (startIdx >= parts.Length || endIdx >= parts.Length) continue;
+                    if (!TryParseAssTime(parts[startIdx], out double startSec) ||
+                        !TryParseAssTime(parts[endIdx], out double endSec) ||
+                        endSec <= startSec)
+                        continue;
+
+                    string styleName = styleIdx < parts.Length ? parts[styleIdx].Trim() : "Default";
+                    styles.TryGetValue(styleName, out var style);
+                    string rawText = parts[textIdx];
+
+                    var cleaned = CleanAssDialogueText(rawText, style?.Italic ?? false, style?.Bold ?? false);
+                    if (string.IsNullOrWhiteSpace(cleaned.Text))
+                        continue;
+
+                    cues.Add(new SubtitleCue
+                    {
+                        StartSec = startSec,
+                        EndSec = endSec,
+                        Text = cleaned.Text,
+                        IsItalic = cleaned.IsItalic,
+                        IsBold = cleaned.IsBold,
+                        AlignmentOverride = cleaned.AlignmentOverride,
+                        AssStyle = style
+                    });
+                }
+            }
+        }
+
+        if (!hasPlayResY)
+            playResY = hasPlayResX ? (int)Math.Round(playResX * 9.0 / 16.0) : 288;
+
+        cues.Sort((a, b) => a.StartSec.CompareTo(b.StartSec));
+        return new SubtitleDocument
+        {
+            Cues = cues,
+            PlayResX = playResX,
+            PlayResY = Math.Max(1, playResY),
+            IsAssSource = isAssSource,
+            SourceLabel = sourceLabel
+        };
+    }
+
+    public static SubtitleDocument ParseSrtOrVttContent(string content, string sourceLabel, bool isVtt)
+    {
+        var cues = new List<SubtitleCue>();
+        string normalized = content.Replace("\r\n", "\n").Replace('\r', '\n');
+        if (normalized.Length > 0 && normalized[0] == '\uFEFF')
+            normalized = normalized[1..];
+
+        string[] lines = normalized.Split('\n');
+        int i = 0;
+
+        if (isVtt && lines.Length > 0 && lines[0].TrimStart().StartsWith("WEBVTT", StringComparison.OrdinalIgnoreCase))
+            i = 1;
+
+        while (i < lines.Length)
+        {
+            while (i < lines.Length && string.IsNullOrWhiteSpace(lines[i]))
+                i++;
+            if (i >= lines.Length) break;
+
+            string cur = lines[i].Trim();
+
+            if (isVtt && (cur.StartsWith("NOTE", StringComparison.OrdinalIgnoreCase) ||
+                          cur.StartsWith("STYLE", StringComparison.OrdinalIgnoreCase) ||
+                          cur.StartsWith("REGION", StringComparison.OrdinalIgnoreCase)))
+            {
+                while (i < lines.Length && !string.IsNullOrWhiteSpace(lines[i]))
+                    i++;
+                continue;
+            }
+
+            // Skip optional numeric index or VTT cue identifier before timestamp line
+            int arrowIdx = cur.IndexOf("-->", StringComparison.Ordinal);
+            if (arrowIdx < 0 && i + 1 < lines.Length && lines[i + 1].Contains("-->", StringComparison.Ordinal))
+            {
+                i++;
+                cur = lines[i].Trim();
+                arrowIdx = cur.IndexOf("-->", StringComparison.Ordinal);
+            }
+
+            if (arrowIdx < 0)
+            {
+                i++;
+                continue;
+            }
+
+            string startRaw = cur[..arrowIdx].Trim();
+            string endAndSettings = cur[(arrowIdx + 3)..].Trim();
+            string endRaw = endAndSettings.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+
+            if (!TryParseFlexibleTime(startRaw, out double startSec) ||
+                !TryParseFlexibleTime(endRaw, out double endSec) ||
+                endSec <= startSec)
+            {
+                i++;
+                continue;
+            }
+
+            i++;
+            var textLines = new List<string>();
+            while (i < lines.Length && !string.IsNullOrWhiteSpace(lines[i]))
+            {
+                textLines.Add(lines[i]);
+                i++;
+            }
+
+            string rawText = string.Join('\n', textLines);
+            var cleaned = CleanSrtVttText(rawText);
+            if (string.IsNullOrWhiteSpace(cleaned.Text))
+                continue;
+
+            cues.Add(new SubtitleCue
+            {
+                StartSec = startSec,
+                EndSec = endSec,
+                Text = cleaned.Text,
+                IsItalic = cleaned.IsItalic,
+                IsBold = cleaned.IsBold,
+                AlignmentOverride = cleaned.AlignmentOverride
+            });
+        }
+
+        cues.Sort((a, b) => a.StartSec.CompareTo(b.StartSec));
+        return new SubtitleDocument
+        {
+            Cues = cues,
+            PlayResX = 1920,
+            PlayResY = 1080,
+            IsAssSource = false,
+            SourceLabel = sourceLabel
+        };
+    }
+
+    private static SubtitleAssStyle ParseAssStyle(string[] cols, string[] parts, bool isLegacySsa)
+    {
+        string Get(string name, string fallback = "")
+        {
+            int idx = Array.IndexOf(cols, name);
+            return idx >= 0 && idx < parts.Length ? parts[idx].Trim() : fallback;
+        }
+
+        static double ParseD(string s, double fallback) =>
+            double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : fallback;
+        static int ParseI(string s, int fallback) =>
+            int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out int v) ? v : fallback;
+
+        var (primHex, primAlpha) = ParseAssColor(Get("primarycolour", "&H00FFFFFF"), "#FFFFFF", 0x00);
+        var (outHex, outAlpha) = ParseAssColor(Get("outlinecolour", "&H00000000"), "#000000", 0x00);
+        var (backHex, backAlpha) = ParseAssColor(Get("backcolour", "&H80000000"), "#000000", 0x80);
+
+        int alignment = ParseI(Get("alignment", "2"), 2);
+        if (isLegacySsa)
+        {
+            // SSA v4 alignments: 1-3 bottom, 5-7 top, 9-11 mid -> ASS numpad
+            alignment = alignment switch
+            {
+                1 => 1, 2 => 2, 3 => 3,
+                5 => 7, 6 => 8, 7 => 9,
+                9 => 4, 10 => 5, 11 => 6,
+                _ => 2
+            };
+        }
+
+        return new SubtitleAssStyle
+        {
+            Name = Get("name", "Default"),
+            FontName = string.IsNullOrWhiteSpace(Get("fontname")) ? "Arial" : Get("fontname"),
+            FontSize = Math.Max(8, ParseD(Get("fontsize"), 56)),
+            PrimaryHexColor = primHex,
+            PrimaryAlpha = primAlpha,
+            OutlineHexColor = outHex,
+            OutlineAlpha = outAlpha,
+            BackHexColor = backHex,
+            BackAlpha = backAlpha,
+            Bold = ParseI(Get("bold"), 0) != 0,
+            Italic = ParseI(Get("italic"), 0) != 0,
+            BorderStyle = ParseI(Get("borderstyle"), 1),
+            Outline = Math.Max(0, ParseD(Get("outline"), 2.0)),
+            Shadow = Math.Max(0, ParseD(Get("shadow"), 1.0)),
+            Alignment = alignment,
+            MarginV = Math.Max(0, ParseD(Get("marginv"), 20))
+        };
+    }
+
+    private static (string hex, byte alpha) ParseAssColor(string raw, string fallbackHex, byte fallbackAlpha)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return (fallbackHex, fallbackAlpha);
+        string s = raw.Trim();
+        if (s.StartsWith("&H", StringComparison.OrdinalIgnoreCase))
+        {
+            string h = s[2..].TrimEnd('&').PadLeft(8, '0');
+            if (h.Length > 8) h = h[^8..];
+            if (uint.TryParse(h, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out uint val))
+            {
+                byte a = (byte)((val >> 24) & 0xFF);
+                byte b = (byte)((val >> 16) & 0xFF);
+                byte g = (byte)((val >> 8) & 0xFF);
+                byte r = (byte)(val & 0xFF);
+                return ($"#{r:X2}{g:X2}{b:X2}", a);
+            }
+        }
+        else if (long.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out long dec) && dec >= 0)
+        {
+            uint val = (uint)dec;
+            byte a = (byte)((val >> 24) & 0xFF);
+            byte b = (byte)((val >> 16) & 0xFF);
+            byte g = (byte)((val >> 8) & 0xFF);
+            byte r = (byte)(val & 0xFF);
+            return ($"#{r:X2}{g:X2}{b:X2}", a);
+        }
+        return (fallbackHex, fallbackAlpha);
+    }
+
+    private static (string Text, bool IsItalic, bool IsBold, int? AlignmentOverride) CleanAssDialogueText(
+        string raw, bool defaultItalic, bool defaultBold)
+    {
+        bool italic = defaultItalic;
+        bool bold = defaultBold;
+        int? align = null;
+        bool inDrawing = false;
+
+        var sb = new StringBuilder(raw.Length);
+        int i = 0;
+        while (i < raw.Length)
+        {
+            if (raw[i] == '{')
+            {
+                int close = raw.IndexOf('}', i + 1);
+                if (close < 0) break;
+
+                string block = raw[(i + 1)..close];
+                // Parse useful override tags before discarding the block
+                var anMatch = Regex.Match(block, @"\\an([1-9])");
+                if (anMatch.Success)
+                    align = anMatch.Groups[1].Value[0] - '0';
+                if (Regex.IsMatch(block, @"\\i1(?![0-9])")) italic = true;
+                else if (Regex.IsMatch(block, @"\\i0(?![0-9])")) italic = false;
+                if (Regex.IsMatch(block, @"\\b1(?![0-9])|\\b[6-9][0-9]{2}")) bold = true;
+                else if (Regex.IsMatch(block, @"\\b0(?![0-9])|\\b[1-5][0-9]{2}")) bold = false;
+
+                var pMatch = Regex.Match(block, @"\\p([0-9]+)");
+                if (pMatch.Success && int.TryParse(pMatch.Groups[1].Value, out int pVal))
+                    inDrawing = pVal > 0;
+
+                i = close + 1;
+                continue;
+            }
+
+            if (inDrawing)
+            {
+                i++;
+                continue;
+            }
+
+            if (raw[i] == '\\' && i + 1 < raw.Length)
+            {
+                char next = raw[i + 1];
+                if (next == 'N' || next == 'n')
+                {
+                    sb.Append('\n');
+                    i += 2;
+                    continue;
+                }
+                if (next == 'h')
+                {
+                    sb.Append('\u00A0');
+                    i += 2;
+                    continue;
+                }
+            }
+
+            sb.Append(raw[i]);
+            i++;
+        }
+
+        string text = Regex.Replace(sb.ToString(), "<[^>]+>", string.Empty);
+        text = WebUtility.HtmlDecode(text);
+        string[] cleanedLines = text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
+        return (string.Join('\n', cleanedLines), italic, bold, align);
+    }
+
+    private static (string Text, bool IsItalic, bool IsBold, int? AlignmentOverride) CleanSrtVttText(string raw)
+    {
+        bool italic = Regex.IsMatch(raw, @"<i\b[^>]*>", RegexOptions.IgnoreCase);
+        bool bold = Regex.IsMatch(raw, @"<b\b[^>]*>", RegexOptions.IgnoreCase);
+        int? align = null;
+
+        var anMatch = Regex.Match(raw, @"\{\\an([1-9])\}");
+        if (anMatch.Success)
+            align = anMatch.Groups[1].Value[0] - '0';
+
+        // Strip ASS override blocks and HTML/VTT tags
+        string text = Regex.Replace(raw, @"\{[^}]*\}", string.Empty);
+        text = Regex.Replace(text, @"<[^>]+>", string.Empty);
+        text = WebUtility.HtmlDecode(text);
+
+        string[] cleanedLines = text.Split('\n').Select(l => l.Trim()).Where(l => l.Length > 0).ToArray();
+        return (string.Join('\n', cleanedLines), italic, bold, align);
+    }
+
+    private static bool TryParseFlexibleTime(string raw, out double seconds)
+    {
+        seconds = 0;
+        string s = raw.Trim().Replace(',', '.');
+        string[] parts = s.Split(':');
+
+        if (parts.Length == 3)
+        {
+            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int h)) return false;
+            if (!int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out int m)) return false;
+            if (!double.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out double sec)) return false;
+            seconds = h * 3600.0 + m * 60.0 + sec;
+            return true;
+        }
+        if (parts.Length == 2)
+        {
+            if (!int.TryParse(parts[0], NumberStyles.Integer, CultureInfo.InvariantCulture, out int m)) return false;
+            if (!double.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double sec)) return false;
+            seconds = m * 60.0 + sec;
+            return true;
+        }
+        return false;
+    }
+
     private static bool TryParseAssTime(string raw, out double seconds)
     {
         seconds = 0;
@@ -307,9 +768,16 @@ public static class SubtitleProcessor
         foreach (string a in args) psi.ArgumentList.Add(a);
 
         using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start FFmpeg.");
+        using var reg = ct.Register(() =>
+        {
+            try { if (!proc.HasExited) proc.Kill(entireProcessTree: true); } catch { }
+        });
         string err = await proc.StandardError.ReadToEndAsync(ct);
         await proc.WaitForExitAsync(ct);
         if (proc.ExitCode != 0)
+        {
+            ct.ThrowIfCancellationRequested();
             throw new InvalidOperationException($"Subtitle conversion failed:\n{err}");
+        }
     }
 }

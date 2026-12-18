@@ -4,11 +4,13 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Shell;
+using System.Windows.Threading;
 using Microsoft.Win32;
 
 namespace HyperBurnAMD;
@@ -21,6 +23,8 @@ public partial class MainWindow : Window
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     private readonly BurnEngine _engine = new();
+    private readonly VideoPreviewPlayer _previewPlayer;
+    private readonly DispatcherTimer _seekDebounceTimer;
     private readonly ObservableCollection<WorkerViewModel> _workerRows = new();
     private readonly Random _rng = new();
 
@@ -30,15 +34,36 @@ public partial class MainWindow : Window
     private string _externalSubPath = "";
     private string _qualityPreset = "speed";
     private double _previewTimestampSec;
+    private double _pendingSeekSec;
+    private SubtitleDocument? _previewSubDoc;
     private CancellationTokenSource? _activeCts;
-    private CancellationTokenSource? _frameCts;
+    private CancellationTokenSource? _subLoadCts;
+    private int? _activeBitmapTrackIdx;
+    private bool _isLoadingPreviewSub;
+    private string _previewSubError = "";
+    private bool _isUpdatingTimelineUi;
+    private bool _isDraggingTimeline;
+    private bool _isHoveringPreview;
+    private bool _hasUserSeeked;
+    private bool _suppressSubReload;
     private bool _isBusy;
     private bool _isReady;
+
+    private static string PreviewSubCacheDir => Path.Combine(Path.GetTempPath(), "HyperBurnAMD", "preview_subs");
 
     public MainWindow()
     {
         InitializeComponent();
         SourceInitialized += (_, _) => ApplyDarkTitleBar();
+
+        _previewPlayer = new VideoPreviewPlayer(Dispatcher);
+        _previewPlayer.FirstFrameReady += PreviewPlayer_FirstFrameReady;
+        _previewPlayer.PositionChanged += PreviewPlayer_PositionChanged;
+        _previewPlayer.PlayStateChanged += PreviewPlayer_PlayStateChanged;
+        _previewPlayer.ErrorOccurred += PreviewPlayer_ErrorOccurred;
+
+        _seekDebounceTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(65) };
+        _seekDebounceTimer.Tick += SeekDebounceTimer_Tick;
 
         WorkersItemsControl.ItemsSource = _workerRows;
         TempDirText.Text = Path.Combine(Path.GetTempPath(), "HyperBurnAMD");
@@ -53,6 +78,7 @@ public partial class MainWindow : Window
 
         _isReady = true;
         RebuildWorkerSlots((int)WorkersSlider.Value);
+        UpdatePreviewStageLayout();
         UpdateLivePreview();
         UpdateDockSummary();
         _ = InitializeHardwareAsync();
@@ -72,10 +98,21 @@ public partial class MainWindow : Window
     private void NavTab_Changed(object sender, RoutedEventArgs e)
     {
         if (!_isReady) return;
+        bool onSubs = NavSubtitles.IsChecked == true;
         ViewMedia.Visibility = NavMedia.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
-        ViewSubtitles.Visibility = NavSubtitles.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+        ViewSubtitles.Visibility = onSubs ? Visibility.Visible : Visibility.Collapsed;
         ViewEngine.Visibility = NavEngine.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
         ViewMonitor.Visibility = NavMonitor.IsChecked == true ? Visibility.Visible : Visibility.Collapsed;
+
+        if (!onSubs)
+        {
+            _previewPlayer.Pause();
+        }
+        else
+        {
+            UpdatePreviewStageLayout();
+            UpdateLivePreview();
+        }
     }
 
     private async Task InitializeHardwareAsync()
@@ -164,14 +201,11 @@ public partial class MainWindow : Window
         string[] videoExts = { ".mkv", ".mp4", ".mov", ".avi", ".webm", ".ts", ".m2ts", ".flv", ".wmv" };
         string[] subExts = { ".srt", ".ass", ".ssa", ".vtt" };
 
-        foreach (string file in files)
-        {
-            string ext = Path.GetExtension(file).ToLowerInvariant();
-            if (videoExts.Contains(ext))
-                await LoadVideoFileAsync(file);
-            else if (subExts.Contains(ext))
-                LoadExternalSubtitle(file);
-        }
+        // Load videos first so a dropped subtitle cleanly overrides any auto-matched sidecar
+        foreach (string file in files.Where(f => videoExts.Contains(Path.GetExtension(f).ToLowerInvariant())))
+            await LoadVideoFileAsync(file);
+        foreach (string file in files.Where(f => subExts.Contains(Path.GetExtension(f).ToLowerInvariant())))
+            LoadExternalSubtitle(file);
     }
 
     private async void DropZone_Click(object sender, MouseButtonEventArgs e) => await BrowseVideoAsync();
@@ -195,28 +229,52 @@ public partial class MainWindow : Window
 
     private async Task LoadVideoFileAsync(string path)
     {
+        _previewPlayer.Clear();
+        _subLoadCts?.Cancel();
+        _seekDebounceTimer.Stop();
+
+        bool switchingVideo = _currentMedia != null && !string.Equals(_videoPath, path, StringComparison.OrdinalIgnoreCase);
+        if (switchingVideo)
+        {
+            _externalSubPath = "";
+            SubPathText.Text = "No external subtitle selected...";
+            _previewSubDoc = null;
+            _previewSubError = "";
+            _hasUserSeeked = false;
+        }
+
         _videoPath = path;
         HeroMovieTitle.Text = Path.GetFileName(path);
         MediaInfoText.Text = "Probing video streams & extracting preview frame...";
         OpenFolderBtn.Visibility = Visibility.Collapsed;
+        PreviewFrameImage.Source = null;
+        HeroThumbImage.Source = null;
+        HeroThumbPlaceholder.Visibility = Visibility.Visible;
+        PreviewEmptyPlaceholder.Visibility = Visibility.Visible;
 
         AutoSuggestOutputPath();
 
-        // Auto-match subtitle in same folder
-        string baseNoExt = Path.Combine(Path.GetDirectoryName(path) ?? "", Path.GetFileNameWithoutExtension(path));
-        foreach (string ext in new[] { ".srt", ".ass", ".vtt", ".ssa" })
+        // Auto-match subtitle in same folder if user hasn't dropped a custom one beforehand
+        if (string.IsNullOrEmpty(_externalSubPath))
         {
-            if (File.Exists(baseNoExt + ext))
+            string baseNoExt = Path.Combine(Path.GetDirectoryName(path) ?? "", Path.GetFileNameWithoutExtension(path));
+            foreach (string ext in new[] { ".srt", ".ass", ".vtt", ".ssa" })
             {
-                LoadExternalSubtitle(baseNoExt + ext);
-                AppendLog($"Auto-matched subtitle: {Path.GetFileName(baseNoExt + ext)}");
-                break;
+                if (File.Exists(baseNoExt + ext))
+                {
+                    _externalSubPath = baseNoExt + ext;
+                    SubPathText.Text = _externalSubPath;
+                    AppendLog($"Auto-matched subtitle: {Path.GetFileName(_externalSubPath)}");
+                    break;
+                }
             }
         }
 
         if (!_hwInfo.HasFfmpeg)
         {
             MediaInfoText.Text = "Video loaded — Click '⬇ Install FFmpeg' in the top bar first.";
+            UpdatePreviewControlsEnabled();
+            UpdateLivePreview();
             UpdateDockSummary();
             return;
         }
@@ -238,73 +296,492 @@ public partial class MainWindow : Window
             foreach (var tr in _currentMedia.SubtitleTracks)
                 options.Add(new SubtitleSourceOption { IsExternal = false, EmbeddedTrack = tr, DisplayName = tr.DisplayName });
 
-            SubSourceCombo.ItemsSource = options;
-            SubSourceCombo.SelectedIndex = string.IsNullOrEmpty(_externalSubPath) && _currentMedia.SubtitleTracks.Count > 0 ? 1 : 0;
+            _suppressSubReload = true;
+            try
+            {
+                SubSourceCombo.ItemsSource = options;
+                SubSourceCombo.SelectedIndex = string.IsNullOrEmpty(_externalSubPath) && _currentMedia.SubtitleTracks.Count > 0 ? 1 : 0;
+                bool isExt = SubSourceCombo.SelectedItem is not SubtitleSourceOption opt || opt.IsExternal;
+                ExternalSubRow.Visibility = isExt ? Visibility.Visible : Visibility.Collapsed;
+            }
+            finally
+            {
+                _suppressSubReload = false;
+            }
+
+            _isUpdatingTimelineUi = true;
+            PreviewTimelineSlider.Minimum = 0;
+            PreviewTimelineSlider.Maximum = Math.Max(0.1, _currentMedia.DurationSec);
+            PreviewTimelineSlider.Value = 0;
+            _isUpdatingTimelineUi = false;
+            PreviewTimeTotalText.Text = FormatTimestamp(_currentMedia.DurationSec);
+            PreviewTimeCurrentText.Text = "00:00:00";
+
+            int? bitmapTrackIdx = GetSelectedBitmapTrackIndex();
+            _activeBitmapTrackIdx = bitmapTrackIdx;
+            _previewPlayer.Configure(
+                _hwInfo.FfmpegPath, path,
+                _currentMedia.Width, _currentMedia.Height, _currentMedia.Fps, _currentMedia.DurationSec,
+                _currentMedia.DisplayAspectRatio, bitmapTrackIdx, hasAudio: _currentMedia.AudioCodecs.Count > 0);
+
+            UpdatePreviewStageLayout();
+            UpdatePreviewControlsEnabled();
 
             AppendLog($"Loaded: {Path.GetFileName(path)} ({MediaInfoText.Text})");
             UpdateDockSummary();
 
-            // Extract real movie frame (~18% in so it skips opening studios/black screens)
-            _previewTimestampSec = Math.Max(5, _currentMedia.DurationSec * 0.18);
-            await RefreshPreviewFrameAsync(_previewTimestampSec);
+            // Load real subtitle cues and land on a scene with dialogue (or ~18% in)
+            _previewTimestampSec = Math.Clamp(_currentMedia.DurationSec * 0.18, 0, Math.Max(0, _currentMedia.DurationSec - 1));
+            await ReloadPreviewSubtitleAsync(autoJumpToCue: true);
         }
         catch (Exception ex)
         {
+            _currentMedia = null;
             MediaInfoText.Text = "Failed to probe video file.";
             AppendLog($"Probe error: {ex.Message}");
+            UpdatePreviewControlsEnabled();
+            UpdateLivePreview();
+        }
+    }
+
+    private SubtitleTrackInfo? GetSelectedEmbeddedTrack() =>
+        SubSourceCombo.SelectedItem is SubtitleSourceOption { IsExternal: false, EmbeddedTrack: not null } opt
+            ? opt.EmbeddedTrack
+            : null;
+
+    private int? GetSelectedBitmapTrackIndex()
+    {
+        var tr = GetSelectedEmbeddedTrack();
+        return tr is { IsBitmap: true } ? tr.TrackIndex : null;
+    }
+
+    private bool HasSubtitleSourceConfigured()
+    {
+        if (GetSelectedEmbeddedTrack() != null) return true;
+        return !string.IsNullOrWhiteSpace(_externalSubPath) && File.Exists(_externalSubPath);
+    }
+
+    private void PreviewPlayer_FirstFrameReady(WriteableBitmap bmp)
+    {
+        PreviewFrameImage.Source = bmp;
+        PreviewEmptyPlaceholder.Visibility = Visibility.Collapsed;
+        HeroThumbImage.Source = bmp;
+        HeroThumbPlaceholder.Visibility = Visibility.Collapsed;
+        UpdatePreviewStageLayout();
+        UpdatePlayBadgeVisibility();
+    }
+
+    private void PreviewPlayer_PositionChanged(double sec)
+    {
+        _previewTimestampSec = sec;
+        if (!_isDraggingTimeline)
+        {
+            _isUpdatingTimelineUi = true;
+            PreviewTimelineSlider.Value = Math.Clamp(sec, PreviewTimelineSlider.Minimum, PreviewTimelineSlider.Maximum);
+            _isUpdatingTimelineUi = false;
+        }
+        PreviewTimeCurrentText.Text = FormatTimestamp(sec);
+        UpdateLivePreview();
+    }
+
+    private void PreviewPlayer_PlayStateChanged(bool isPlaying)
+    {
+        PreviewPlayBtn.Content = isPlaying ? "⏸  Pause" : "▶  Play";
+        PreviewPlayBadgeIcon.Text = isPlaying ? "⏸" : "▶";
+        PreviewPlayBadgeIcon.Margin = isPlaying ? new Thickness(0) : new Thickness(3, 0, 0, 0);
+        UpdatePlayBadgeVisibility();
+    }
+
+    private void PreviewPlayer_ErrorOccurred(string message)
+    {
+        PreviewFrameTimeText.Text = $"Preview error: {message}";
+        AppendLog($"Preview error: {message}");
+    }
+
+    private void PreviewViewport_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (!_isReady) return;
+        UpdatePreviewStageLayout();
+        UpdateLivePreview();
+    }
+
+    private void PreviewViewport_MouseEnter(object sender, MouseEventArgs e)
+    {
+        _isHoveringPreview = true;
+        UpdatePlayBadgeVisibility();
+    }
+
+    private void PreviewViewport_MouseLeave(object sender, MouseEventArgs e)
+    {
+        _isHoveringPreview = false;
+        UpdatePlayBadgeVisibility();
+    }
+
+    private void UpdatePlayBadgeVisibility()
+    {
+        bool show = _isHoveringPreview && _currentMedia != null && _previewPlayer.HasMedia;
+        PreviewPlayBadge.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private void UpdatePreviewStageLayout()
+    {
+        double availW = PreviewViewport.ActualWidth;
+        double availH = PreviewViewport.ActualHeight;
+        if (availW <= 10 || availH <= 10) return;
+
+        double dar = _currentMedia is { DisplayAspectRatio: > 0.1 }
+            ? _currentMedia.DisplayAspectRatio
+            : 16.0 / 9.0;
+
+        double stageW, stageH;
+        if (availW / availH >= dar)
+        {
+            stageH = availH;
+            stageW = availH * dar;
+        }
+        else
+        {
+            stageW = availW;
+            stageH = availW / dar;
+        }
+
+        PreviewVideoStage.Width = Math.Max(40, stageW);
+        PreviewVideoStage.Height = Math.Max(40, stageH);
+    }
+
+    private void UpdatePreviewControlsEnabled()
+    {
+        bool hasVideo = _currentMedia != null && _previewPlayer.HasMedia;
+        bool hasAudio = hasVideo && _currentMedia!.AudioCodecs.Count > 0;
+        bool hasCues = hasVideo && _previewSubDoc is { Cues.Count: > 0 };
+
+        PreviewTimelineSlider.IsEnabled = hasVideo;
+        PreviewPlayBtn.IsEnabled = hasVideo;
+        PreviewMuteBtn.IsEnabled = hasAudio;
+        PreviewVolumeSlider.IsEnabled = hasAudio;
+        PreviewMuteBtn.Content = !hasAudio ? "🔇" : (_previewPlayer.IsMuted || _previewPlayer.Volume <= 0.001f ? "🔇" : "🔊");
+        PrevSceneBtn.IsEnabled = hasVideo;
+        NextSceneBtn.IsEnabled = hasVideo;
+        RandomSceneBtn.IsEnabled = hasVideo;
+        PrevLineBtn.IsEnabled = hasCues;
+        NextLineBtn.IsEnabled = hasCues;
+    }
+
+    private void PreviewMuteBtn_Click(object sender, RoutedEventArgs e)
+    {
+        _previewPlayer.IsMuted = !_previewPlayer.IsMuted;
+        PreviewMuteBtn.Content = _previewPlayer.IsMuted || _previewPlayer.Volume <= 0.001f ? "🔇" : "🔊";
+    }
+
+    private void PreviewVolumeSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_isReady) return;
+        float vol = (float)(PreviewVolumeSlider.Value / 100.0);
+        _previewPlayer.Volume = vol;
+        if (vol > 0.001f && _previewPlayer.IsMuted)
+            _previewPlayer.IsMuted = false;
+        PreviewMuteBtn.Content = _previewPlayer.IsMuted || vol <= 0.001f ? "🔇" : "🔊";
+    }
+
+    private async Task ReloadPreviewSubtitleAsync(bool autoJumpToCue)
+    {
+        _subLoadCts?.Cancel();
+        _subLoadCts = new CancellationTokenSource();
+        var ct = _subLoadCts.Token;
+
+        _previewSubError = "";
+        int? prevBitmapIdx = _activeBitmapTrackIdx;
+        var embedded = GetSelectedEmbeddedTrack();
+
+        if (embedded != null)
+        {
+            if (embedded.IsBitmap)
+            {
+                _isLoadingPreviewSub = false;
+                _previewSubDoc = null;
+                _activeBitmapTrackIdx = embedded.TrackIndex;
+                _previewPlayer.SetBitmapSubtitleTrack(embedded.TrackIndex);
+                UpdatePreviewControlsEnabled();
+                UpdateLivePreview();
+                if (_currentMedia != null)
+                    await RefreshPreviewFrameAsync(_previewTimestampSec);
+                return;
+            }
+
+            _activeBitmapTrackIdx = null;
+            _previewPlayer.SetBitmapSubtitleTrack(null);
+            _previewSubDoc = null;
+            _isLoadingPreviewSub = true;
+            UpdatePreviewControlsEnabled();
+            UpdateLivePreview();
+
+            if (_currentMedia == null || !_hwInfo.HasFfmpeg)
+            {
+                _isLoadingPreviewSub = false;
+                return;
+            }
+
+            try
+            {
+                var doc = await SubtitleProcessor.ExtractEmbeddedSubtitleDocumentAsync(
+                    _hwInfo.FfmpegPath, _videoPath, embedded, PreviewSubCacheDir, ct);
+                if (ct.IsCancellationRequested) return;
+
+                _previewSubDoc = doc;
+                _isLoadingPreviewSub = false;
+                AppendLog($"Loaded {doc.Cues.Count:N0} subtitle lines from {embedded.DisplayName}");
+            }
+            catch (OperationCanceledException) { return; }
+            catch (Exception ex)
+            {
+                if (ct.IsCancellationRequested) return;
+                _isLoadingPreviewSub = false;
+                _previewSubError = $"Could not load embedded subtitles: {ex.Message.Split('\n')[0]}";
+                AppendLog($"Subtitle preview error: {ex.Message}");
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(_externalSubPath) && File.Exists(_externalSubPath))
+        {
+            _activeBitmapTrackIdx = null;
+            _previewPlayer.SetBitmapSubtitleTrack(null);
+            _isLoadingPreviewSub = false;
+            try
+            {
+                _previewSubDoc = SubtitleProcessor.LoadExternalSubtitleDocument(_externalSubPath);
+                AppendLog($"Loaded {_previewSubDoc.Cues.Count:N0} subtitle lines for live preview: {Path.GetFileName(_externalSubPath)}");
+            }
+            catch (Exception ex)
+            {
+                _previewSubDoc = null;
+                _previewSubError = $"Could not parse subtitle file: {ex.Message}";
+                AppendLog($"Subtitle parse error: {ex.Message}");
+            }
+        }
+        else
+        {
+            _activeBitmapTrackIdx = null;
+            _previewPlayer.SetBitmapSubtitleTrack(null);
+            _isLoadingPreviewSub = false;
+            _previewSubDoc = null;
+        }
+
+        UpdatePreviewControlsEnabled();
+
+        if (_currentMedia != null)
+        {
+            double targetSec = _previewTimestampSec;
+            if (autoJumpToCue && _previewSubDoc is { Cues.Count: > 0 })
+            {
+                int syncMs = GetSyncOffsetMs();
+                double preferredMin = _currentMedia.DurationSec * 0.15;
+                double? cueTime = _previewSubDoc.FindFirstCueAtOrAfter(preferredMin, syncMs)
+                                  ?? _previewSubDoc.FindFirstCueAtOrAfter(0, syncMs);
+                if (cueTime.HasValue)
+                    targetSec = cueTime.Value;
+            }
+
+            if (autoJumpToCue || prevBitmapIdx != _activeBitmapTrackIdx || _previewPlayer.Bitmap == null)
+                await RefreshPreviewFrameAsync(targetSec);
+            else
+                UpdateLivePreview();
+        }
+        else
+        {
+            UpdateLivePreview();
         }
     }
 
     private async Task RefreshPreviewFrameAsync(double sec)
     {
-        if (_currentMedia == null || string.IsNullOrEmpty(_videoPath)) return;
-
-        _frameCts?.Cancel();
-        _frameCts = new CancellationTokenSource();
-        var token = _frameCts.Token;
-
-        double clamped = Math.Clamp(sec, 0, Math.Max(0, _currentMedia.DurationSec - 2));
+        if (_currentMedia == null || !_previewPlayer.HasMedia) return;
+        double clamped = Math.Clamp(sec, 0, Math.Max(0, _currentMedia.DurationSec - 0.1));
         _previewTimestampSec = clamped;
-        PreviewFrameTimeText.Text = $"Scene @ {TimeSpan.FromSeconds(clamped):hh\\:mm\\:ss}";
-
-        byte[]? jpg = await _engine.ExtractPreviewFrameAsync(_videoPath, clamped, token);
-        if (token.IsCancellationRequested || jpg == null) return;
-
-        var bmp = BytesToBitmap(jpg);
-        if (bmp != null)
-        {
-            PreviewFrameImage.Source = bmp;
-            HeroThumbImage.Source = bmp;
-            HeroThumbPlaceholder.Visibility = Visibility.Collapsed;
-        }
+        await _previewPlayer.SeekFrameAsync(clamped);
     }
 
-    private static BitmapImage? BytesToBitmap(byte[] bytes)
+    private void RequestDebouncedSeek(double sec, bool immediate)
     {
-        try
+        if (_currentMedia == null || !_previewPlayer.HasMedia) return;
+        double clamped = Math.Clamp(sec, 0, Math.Max(0, _currentMedia.DurationSec - 0.1));
+        _pendingSeekSec = clamped;
+        _previewTimestampSec = clamped;
+        PreviewTimeCurrentText.Text = FormatTimestamp(clamped);
+        UpdateLivePreview();
+
+        if (immediate)
         {
-            using var ms = new MemoryStream(bytes);
-            var bmp = new BitmapImage();
-            bmp.BeginInit();
-            bmp.CacheOption = BitmapCacheOption.OnLoad;
-            bmp.StreamSource = ms;
-            bmp.EndInit();
-            bmp.Freeze();
-            return bmp;
+            _seekDebounceTimer.Stop();
+            _ = _previewPlayer.SeekFrameAsync(clamped);
         }
-        catch { return null; }
+        else
+        {
+            _seekDebounceTimer.Stop();
+            _seekDebounceTimer.Start();
+        }
     }
 
-    private async void PrevScene_Click(object sender, RoutedEventArgs e) => await RefreshPreviewFrameAsync(_previewTimestampSec - 300);
-    private async void NextScene_Click(object sender, RoutedEventArgs e) => await RefreshPreviewFrameAsync(_previewTimestampSec + 300);
+    private void SeekDebounceTimer_Tick(object? sender, EventArgs e)
+    {
+        _seekDebounceTimer.Stop();
+        _ = _previewPlayer.SeekFrameAsync(_pendingSeekSec);
+    }
+
+    private void TogglePreviewPlayback()
+    {
+        if (_currentMedia == null || !_previewPlayer.HasMedia || _isBusy) return;
+        if (_previewPlayer.IsPlaying)
+        {
+            _previewPlayer.Pause();
+        }
+        else
+        {
+            double start = _previewTimestampSec >= Math.Max(0, _currentMedia.DurationSec - 0.5)
+                ? 0
+                : _previewTimestampSec;
+            _ = _previewPlayer.PlayAsync(start);
+        }
+    }
+
+    private void PreviewPlayBtn_Click(object sender, RoutedEventArgs e) => TogglePreviewPlayback();
+
+    private void PreviewViewport_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (_currentMedia != null && _previewPlayer.HasMedia)
+            TogglePreviewPlayback();
+    }
+
+    private void PreviewTimelineSlider_DragStarted(object sender, DragStartedEventArgs e)
+    {
+        _isDraggingTimeline = true;
+        _hasUserSeeked = true;
+        _previewPlayer.Pause();
+    }
+
+    private void PreviewTimelineSlider_DragCompleted(object sender, DragCompletedEventArgs e)
+    {
+        _isDraggingTimeline = false;
+        _hasUserSeeked = true;
+        RequestDebouncedSeek(PreviewTimelineSlider.Value, immediate: true);
+    }
+
+    private void PreviewTimelineSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+    {
+        if (!_isReady || _isUpdatingTimelineUi || _currentMedia == null) return;
+        _hasUserSeeked = true;
+        if (_isDraggingTimeline)
+        {
+            RequestDebouncedSeek(PreviewTimelineSlider.Value, immediate: false);
+        }
+        else if (_previewPlayer.IsPlaying)
+        {
+            double target = Math.Clamp(PreviewTimelineSlider.Value, 0, Math.Max(0, _currentMedia.DurationSec - 0.1));
+            _previewTimestampSec = target;
+            PreviewTimeCurrentText.Text = FormatTimestamp(target);
+            UpdateLivePreview();
+            _ = _previewPlayer.PlayAsync(target);
+        }
+        else
+        {
+            // Click-to-seek directly on the track
+            RequestDebouncedSeek(PreviewTimelineSlider.Value, immediate: true);
+        }
+    }
+
+    private void Window_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (!_isReady || ViewSubtitles.Visibility != Visibility.Visible) return;
+        if (Keyboard.FocusedElement is TextBox) return;
+        if (_currentMedia == null || !_previewPlayer.HasMedia) return;
+
+        if (e.Key == Key.Space)
+        {
+            e.Handled = true;
+            TogglePreviewPlayback();
+        }
+        else if (e.Key == Key.M)
+        {
+            e.Handled = true;
+            if (PreviewMuteBtn.IsEnabled)
+                PreviewMuteBtn_Click(this, new RoutedEventArgs());
+        }
+        else if (e.Key == Key.Left && Keyboard.FocusedElement is not Slider)
+        {
+            e.Handled = true;
+            _hasUserSeeked = true;
+            double delta = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? 1 : 5;
+            RequestDebouncedSeek(_previewTimestampSec - delta, immediate: true);
+        }
+        else if (e.Key == Key.Right && Keyboard.FocusedElement is not Slider)
+        {
+            e.Handled = true;
+            _hasUserSeeked = true;
+            double delta = (Keyboard.Modifiers & ModifierKeys.Shift) != 0 ? 1 : 5;
+            RequestDebouncedSeek(_previewTimestampSec + delta, immediate: true);
+        }
+    }
+
+    private async void PrevLine_Click(object sender, RoutedEventArgs e)
+    {
+        if (_previewSubDoc == null || _currentMedia == null) return;
+        double? t = _previewSubDoc.FindPrevCueTime(_previewTimestampSec, GetSyncOffsetMs());
+        if (t.HasValue)
+        {
+            _hasUserSeeked = true;
+            await RefreshPreviewFrameAsync(t.Value);
+        }
+    }
+
+    private async void NextLine_Click(object sender, RoutedEventArgs e)
+    {
+        if (_previewSubDoc == null || _currentMedia == null) return;
+        double? t = _previewSubDoc.FindNextCueTime(_previewTimestampSec, GetSyncOffsetMs());
+        if (t.HasValue)
+        {
+            _hasUserSeeked = true;
+            await RefreshPreviewFrameAsync(t.Value);
+        }
+    }
+
+    private async void PrevScene_Click(object sender, RoutedEventArgs e)
+    {
+        _hasUserSeeked = true;
+        await RefreshPreviewFrameAsync(_previewTimestampSec - 300);
+    }
+
+    private async void NextScene_Click(object sender, RoutedEventArgs e)
+    {
+        _hasUserSeeked = true;
+        await RefreshPreviewFrameAsync(_previewTimestampSec + 300);
+    }
 
     private async void RandomScene_Click(object sender, RoutedEventArgs e)
     {
-        if (_currentMedia == null || _currentMedia.DurationSec < 10) return;
+        if (_currentMedia == null || _currentMedia.DurationSec < 1) return;
+        _hasUserSeeked = true;
         double min = _currentMedia.DurationSec * 0.08;
         double max = _currentMedia.DurationSec * 0.88;
-        double target = min + _rng.NextDouble() * (max - min);
+
+        double target;
+        if (_previewSubDoc is { Cues.Count: > 0 })
+        {
+            target = _previewSubDoc.FindRandomCueTime(min, max, GetSyncOffsetMs(), _rng)
+                     ?? (min + _rng.NextDouble() * (max - min));
+        }
+        else
+        {
+            target = min + _rng.NextDouble() * (max - min);
+        }
+
         await RefreshPreviewFrameAsync(target);
+    }
+
+    private static string FormatTimestamp(double sec)
+    {
+        if (sec < 0 || double.IsNaN(sec) || double.IsInfinity(sec)) sec = 0;
+        var ts = TimeSpan.FromSeconds(sec);
+        return ts.TotalHours >= 1
+            ? ts.ToString(@"hh\:mm\:ss")
+            : $"00:{ts:mm\\:ss}";
     }
 
     private void BrowseSub_Click(object sender, RoutedEventArgs e)
@@ -323,9 +800,19 @@ public partial class MainWindow : Window
     {
         _externalSubPath = path;
         SubPathText.Text = path;
-        if (SubSourceCombo.Items.Count > 0)
-            SubSourceCombo.SelectedIndex = 0;
+        _suppressSubReload = true;
+        try
+        {
+            if (SubSourceCombo.Items.Count > 0)
+                SubSourceCombo.SelectedIndex = 0;
+            ExternalSubRow.Visibility = Visibility.Visible;
+        }
+        finally
+        {
+            _suppressSubReload = false;
+        }
         UpdateDockSummary();
+        _ = ReloadPreviewSubtitleAsync(autoJumpToCue: !_hasUserSeeked);
     }
 
     private void SubSourceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
@@ -334,6 +821,8 @@ public partial class MainWindow : Window
         bool isExt = SubSourceCombo.SelectedItem is not SubtitleSourceOption opt || opt.IsExternal;
         ExternalSubRow.Visibility = isExt ? Visibility.Visible : Visibility.Collapsed;
         UpdateDockSummary();
+        if (!_suppressSubReload)
+            _ = ReloadPreviewSubtitleAsync(autoJumpToCue: false);
     }
 
     private void FormatRadio_Changed(object sender, RoutedEventArgs e)
@@ -417,6 +906,14 @@ public partial class MainWindow : Window
         SyncOffsetBox.Text = (cur + delta).ToString(CultureInfo.InvariantCulture);
     }
 
+    private void SyncOffsetBox_TextChanged(object sender, TextChangedEventArgs e) => UpdateLivePreview();
+
+    private int GetSyncOffsetMs()
+    {
+        int.TryParse(SyncOffsetBox.Text.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out int syncMs);
+        return syncMs;
+    }
+
     private void UpdateLivePreview()
     {
         if (!_isReady) return;
@@ -429,26 +926,210 @@ public partial class MainWindow : Window
         string fontName = (FontCombo.SelectedItem as ComboBoxItem)?.Content?.ToString() ?? "Arial";
         string outlineMode = (OutlineCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Outline";
         bool topPos = ((PosCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "Bottom") == "Top";
+        bool bold = BoldCheck.IsChecked == true;
+        Color primaryColor = TryParseHexColor(ColorCustomBox.Text, Colors.White);
 
-        PreviewSubText.FontFamily = new FontFamily(fontName);
-        PreviewSubText.FontSize = Math.Max(12, fontPx * (360.0 / 1080.0) * 1.15);
-        PreviewSubText.FontWeight = BoldCheck.IsChecked == true ? FontWeights.Bold : FontWeights.Normal;
+        double stageW = PreviewVideoStage.Width;
+        double stageH = PreviewVideoStage.Height;
+        if (double.IsNaN(stageW) || stageW < 40) stageW = Math.Max(320, PreviewViewport.ActualWidth);
+        if (double.IsNaN(stageH) || stageH < 40) stageH = Math.Max(180, PreviewViewport.ActualHeight);
+        if (stageW < 40) stageW = 640;
+        if (stageH < 40) stageH = 360;
 
+        double pxScale = stageH / 1080.0;
+        double maxTextWidth = Math.Max(60, stageW - Math.Max(16, 96 * pxScale));
+        double scaledMarginH = Math.Max(8, 48 * pxScale);
+
+        var embedded = GetSelectedEmbeddedTrack();
+        bool isBitmapSub = embedded is { IsBitmap: true };
+        bool hasSubConfigured = HasSubtitleSourceConfigured();
+        int syncMs = GetSyncOffsetMs();
+
+        // Hide both overlays by default; populate only what applies right now
+        PreviewSubBottom.Visibility = Visibility.Collapsed;
+        PreviewSubTop.Visibility = Visibility.Collapsed;
+
+        // Header status text
+        string timeTag = _currentMedia != null ? $"Scene @ {FormatTimestamp(_previewTimestampSec)}" : "No video loaded";
+
+        if (_currentMedia == null)
+        {
+            PreviewFrameTimeText.Text = hasSubConfigured
+                ? $"Subtitle ready ({_previewSubDoc?.Cues.Count ?? 0:N0} lines) — load a video to preview"
+                : "Drop a movie to preview & play with your subtitles";
+            return;
+        }
+
+        if (_isLoadingPreviewSub)
+        {
+            PreviewFrameTimeText.Text = $"{timeTag}  ·  Extracting embedded subtitles...";
+            return;
+        }
+        if (isBitmapSub)
+        {
+            PreviewFrameTimeText.Text = $"{timeTag}  ·  Bitmap subtitle (rendered by FFmpeg)";
+            return;
+        }
+        if (!string.IsNullOrEmpty(_previewSubError))
+        {
+            PreviewFrameTimeText.Text = $"{timeTag}  ·  {_previewSubError}";
+            return;
+        }
+        if (!hasSubConfigured || _previewSubDoc == null || _previewSubDoc.Cues.Count == 0)
+        {
+            // No subtitle loaded yet — show honest sample styling text so style sliders stay usable
+            PreviewFrameTimeText.Text = hasSubConfigured
+                ? $"{timeTag}  ·  Subtitle file has 0 cues"
+                : $"{timeTag}  ·  No subtitle selected — showing sample text";
+            ApplyStyledTextToOverlay(
+                topPos ? PreviewSubTop : PreviewSubBottom,
+                "Sample preview — load a subtitle file\nor select an embedded track (ă â î ș ț)",
+                fontName, fontPx, bold, false, primaryColor, outlineMode, topPos, marginPx,
+                pxScale, scaledMarginH, maxTextWidth);
+            return;
+        }
+
+        var activeCues = _previewSubDoc!.GetActiveCues(_previewTimestampSec, syncMs);
+        if (activeCues.Count == 0)
+        {
+            PreviewFrameTimeText.Text = $"{timeTag}  ·  No subtitle here ({_previewSubDoc.Cues.Count:N0} lines loaded)";
+            return;
+        }
+
+        int cueNumber = _previewSubDoc.Cues.IndexOf(activeCues[0]) + 1;
+        PreviewFrameTimeText.Text = $"{timeTag}  ·  Line {cueNumber:N0} / {_previewSubDoc.Cues.Count:N0}";
+
+        bool useOrigAss = outlineMode == "OriginalAss" && _previewSubDoc.IsAssSource;
+        var topCues = new List<SubtitleCue>();
+        var bottomCues = new List<SubtitleCue>();
+
+        foreach (var cue in activeCues)
+        {
+            bool cueTop = useOrigAss
+                ? (cue.AlignmentOverride ?? cue.AssStyle?.Alignment ?? 2) >= 7
+                : topPos;
+            if (cueTop) topCues.Add(cue);
+            else bottomCues.Add(cue);
+        }
+
+        if (topCues.Count > 0)
+        {
+            string combined = string.Join('\n', topCues.Select(c => c.Text));
+            ApplyCueToOverlay(PreviewSubTop, combined, topCues[0],
+                fontName, fontPx, bold, primaryColor, outlineMode, true, marginPx,
+                stageH, pxScale, scaledMarginH, maxTextWidth);
+        }
+        if (bottomCues.Count > 0)
+        {
+            string combined = string.Join('\n', bottomCues.Select(c => c.Text));
+            ApplyCueToOverlay(PreviewSubBottom, combined, bottomCues[0],
+                fontName, fontPx, bold, primaryColor, outlineMode, false, marginPx,
+                stageH, pxScale, scaledMarginH, maxTextWidth);
+        }
+    }
+
+    private void ApplyCueToOverlay(
+        OutlinedSubtitleBlock target, string text, SubtitleCue cue,
+        string fallbackFont, int fallbackFontPx, bool fallbackBold, Color fallbackColor,
+        string outlineMode, bool topPos, int fallbackMarginPx,
+        double stageH, double pxScale, double marginH, double maxTextWidth)
+    {
+        if (outlineMode == "OriginalAss" && _previewSubDoc is { IsAssSource: true } doc && cue.AssStyle is { } st)
+        {
+            double assScale = stageH / Math.Max(1, doc.PlayResY);
+            double wpfSize = Math.Max(8, st.FontSize * assScale / 1.15);
+            double marginV = Math.Max(4, st.MarginV * assScale);
+            Color prim = TryParseHexColor(st.PrimaryHexColor, Colors.White);
+            prim.A = (byte)(255 - st.PrimaryAlpha);
+            Color outCol = TryParseHexColor(st.OutlineHexColor, Colors.Black);
+            outCol.A = (byte)(255 - st.OutlineAlpha);
+            Color backCol = TryParseHexColor(st.BackHexColor, Colors.Black);
+            backCol.A = (byte)(255 - st.BackAlpha);
+
+            bool showBox = st.BorderStyle == 3;
+            double outlinePx = showBox ? 0 : st.Outline * assScale;
+            double shadowPx = showBox ? 0 : st.Shadow * assScale;
+
+            target.Margin = topPos ? new Thickness(marginH, marginV, marginH, 0) : new Thickness(marginH, 0, marginH, marginV);
+            target.Apply(
+                text,
+                new FontFamily(st.FontName),
+                wpfSize,
+                (cue.IsBold || st.Bold) ? FontWeights.Bold : FontWeights.Normal,
+                cue.IsItalic ? FontStyles.Italic : FontStyles.Normal,
+                prim,
+                outCol,
+                outlinePx,
+                shadowPx,
+                backCol,
+                showBox,
+                showBox ? outCol : backCol,
+                Math.Max(3, st.Outline * assScale * 1.4),
+                Math.Max(2, st.Outline * assScale * 0.8),
+                maxTextWidth);
+            target.Visibility = Visibility.Visible;
+            return;
+        }
+
+        ApplyStyledTextToOverlay(target, text, fallbackFont, fallbackFontPx, fallbackBold, cue.IsItalic,
+            fallbackColor, outlineMode, topPos, fallbackMarginPx, pxScale, marginH, maxTextWidth);
+    }
+
+    private static void ApplyStyledTextToOverlay(
+        OutlinedSubtitleBlock target, string text,
+        string fontName, int fontPx, bool bold, bool italic, Color primaryColor,
+        string outlineMode, bool topPos, int marginPx,
+        double pxScale, double marginH, double maxTextWidth)
+    {
+        // libass Fontsize is cell height (ascent+descent ≈ 1.15× WPF em-size for Arial/Sans)
+        double wpfSize = Math.Max(8, fontPx * pxScale / 1.15);
+        double marginV = Math.Max(4, marginPx * pxScale);
+
+        bool showBox = outlineMode == "Box";
+        double outlinePx = outlineMode switch
+        {
+            "Box" => 0,
+            "Shadow" => 1.6 * pxScale,
+            _ => 3.2 * pxScale
+        };
+        double shadowPx = outlineMode switch
+        {
+            "Box" => 0,
+            "Shadow" => 3.5 * pxScale,
+            _ => 1.5 * pxScale
+        };
+
+        target.Margin = topPos ? new Thickness(marginH, marginV, marginH, 0) : new Thickness(marginH, 0, marginH, marginV);
+        target.Apply(
+            text,
+            new FontFamily(fontName),
+            wpfSize,
+            bold ? FontWeights.Bold : FontWeights.Normal,
+            italic ? FontStyles.Italic : FontStyles.Normal,
+            primaryColor,
+            Colors.Black,
+            outlinePx,
+            shadowPx,
+            Color.FromArgb(135, 0, 0, 0),
+            showBox,
+            Colors.Black,
+            Math.Max(5, 8 * pxScale),
+            Math.Max(2, 4 * pxScale),
+            maxTextWidth);
+        target.Visibility = Visibility.Visible;
+    }
+
+    private static Color TryParseHexColor(string? raw, Color fallback)
+    {
         try
         {
-            string hex = ColorCustomBox.Text.Trim();
+            string hex = (raw ?? "").Trim();
             if (!hex.StartsWith('#')) hex = "#" + hex;
             if (hex.Length == 7)
-                PreviewSubText.Foreground = new SolidColorBrush((Color)ColorConverter.ConvertFromString(hex));
+                return (Color)ColorConverter.ConvertFromString(hex);
         }
         catch { }
-
-        double scaledMargin = Math.Max(12, marginPx * (360.0 / 1080.0));
-        PreviewBoxBorder.VerticalAlignment = topPos ? VerticalAlignment.Top : VerticalAlignment.Bottom;
-        PreviewBoxBorder.Margin = topPos ? new Thickness(28, scaledMargin, 28, 0) : new Thickness(28, 0, 28, scaledMargin);
-        PreviewBoxBorder.Background = outlineMode == "Box"
-            ? new SolidColorBrush(Color.FromArgb(190, 0, 0, 0))
-            : Brushes.Transparent;
+        return fallback;
     }
 
     // ==================== SPEED PRESETS & ENGINE ====================
@@ -638,7 +1319,8 @@ public partial class MainWindow : Window
         try
         {
             var logProg = new Progress<string>(AppendLog);
-            string clipPath = await _engine.BurnPreviewClipAsync(cfg, logProg, _activeCts.Token);
+            double? preferredStart = _hasUserSeeked && _previewTimestampSec > 0 ? _previewTimestampSec : null;
+            string clipPath = await _engine.BurnPreviewClipAsync(cfg, logProg, _activeCts.Token, preferredStart);
             StageText.Text = "15s Preview Clip Ready!";
             Process.Start(new ProcessStartInfo(clipPath) { UseShellExecute = true });
         }
@@ -774,6 +1456,8 @@ public partial class MainWindow : Window
     private void SetBusy(bool busy)
     {
         _isBusy = busy;
+        if (busy)
+            _previewPlayer.Pause();
         BurnBtn.IsEnabled = !busy;
         TestClipBtn.IsEnabled = !busy;
         EncoderCombo.IsEnabled = !busy;
@@ -807,5 +1491,9 @@ public partial class MainWindow : Window
             _activeCts?.Cancel();
             _engine.CancelAllProcesses();
         }
+        _seekDebounceTimer.Stop();
+        _subLoadCts?.Cancel();
+        _previewPlayer.Dispose();
+        try { if (Directory.Exists(PreviewSubCacheDir)) Directory.Delete(PreviewSubCacheDir, recursive: true); } catch { }
     }
 }

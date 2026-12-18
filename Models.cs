@@ -32,6 +32,7 @@ public sealed class MediaInfo
     public string FilePath { get; init; } = "";
     public int Width { get; init; } = 1920;
     public int Height { get; init; } = 1080;
+    public double DisplayAspectRatio { get; init; } = 16.0 / 9.0;
     public double Fps { get; init; } = 24.0;
     public double DurationSec { get; init; }
     public string VideoCodec { get; init; } = "unknown";
@@ -138,4 +139,147 @@ public sealed class WorkerViewModel : INotifyPropertyChanged
     public event PropertyChangedEventHandler? PropertyChanged;
     private void OnPropertyChanged([CallerMemberName] string? name = null) =>
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
+}
+
+public sealed class SubtitleAssStyle
+{
+    public string Name { get; init; } = "Default";
+    public string FontName { get; init; } = "Arial";
+    public double FontSize { get; init; } = 56;
+    public string PrimaryHexColor { get; init; } = "#FFFFFF";
+    public byte PrimaryAlpha { get; init; } = 0x00;
+    public string OutlineHexColor { get; init; } = "#000000";
+    public byte OutlineAlpha { get; init; } = 0x00;
+    public string BackHexColor { get; init; } = "#000000";
+    public byte BackAlpha { get; init; } = 0x80;
+    public bool Bold { get; init; } = true;
+    public bool Italic { get; init; }
+    public int BorderStyle { get; init; } = 1; // 1=Outline+Shadow, 3=Opaque box
+    public double Outline { get; init; } = 2.0;
+    public double Shadow { get; init; } = 1.0;
+    public int Alignment { get; init; } = 2;   // Numpad 1-9
+    public double MarginV { get; init; } = 20;
+}
+
+public sealed class SubtitleCue
+{
+    public double StartSec { get; init; }
+    public double EndSec { get; init; }
+    public string Text { get; init; } = "";
+    public bool IsItalic { get; init; }
+    public bool IsBold { get; init; }
+    public int? AlignmentOverride { get; init; }
+    public SubtitleAssStyle? AssStyle { get; init; }
+}
+
+public sealed class SubtitleDocument
+{
+    public List<SubtitleCue> Cues { get; init; } = new();
+    public int PlayResX { get; init; } = 1920;
+    public int PlayResY { get; init; } = 1080;
+    public bool IsAssSource { get; init; }
+    public string SourceLabel { get; init; } = "";
+
+    public List<SubtitleCue> GetActiveCues(double videoTimeSec, int syncOffsetMs)
+    {
+        if (Cues.Count == 0) return new List<SubtitleCue>();
+        double offsetSec = syncOffsetMs / 1000.0;
+        double effectiveTime = videoTimeSec - offsetSec;
+
+        // Cues are sorted by StartSec; scan active range cleanly
+        var active = new List<SubtitleCue>();
+        for (int i = 0; i < Cues.Count; i++)
+        {
+            var cue = Cues[i];
+            if (cue.StartSec > effectiveTime)
+                break;
+            if (cue.EndSec >= effectiveTime)
+                active.Add(cue);
+        }
+        return active;
+    }
+
+    public double? FindFirstCueAtOrAfter(double minVideoTimeSec, int syncOffsetMs)
+    {
+        double offsetSec = syncOffsetMs / 1000.0;
+        foreach (var cue in Cues)
+        {
+            double start = cue.StartSec + offsetSec;
+            double end = cue.EndSec + offsetSec;
+            if (end >= minVideoTimeSec && start >= 0)
+                return Math.Max(0, start + Math.Min(0.4, (end - start) * 0.25));
+        }
+        return null;
+    }
+
+    public double? FindPrevCueTime(double videoTimeSec, int syncOffsetMs)
+    {
+        double offsetSec = syncOffsetMs / 1000.0;
+        double effectiveTime = videoTimeSec - offsetSec;
+
+        // If currently inside a subtitle cue, step before it so Prev Line never loops on the same line
+        double cutoff = effectiveTime - 0.1;
+        for (int i = 0; i < Cues.Count; i++)
+        {
+            var c = Cues[i];
+            if (c.StartSec > effectiveTime) break;
+            if (c.EndSec >= effectiveTime && c.StartSec - 0.05 < cutoff)
+                cutoff = c.StartSec - 0.05;
+        }
+
+        for (int i = Cues.Count - 1; i >= 0; i--)
+        {
+            var c = Cues[i];
+            if (c.StartSec < cutoff)
+            {
+                double start = c.StartSec + offsetSec;
+                if (start >= 0)
+                {
+                    double mid = Math.Min(0.35, Math.Max(0, (c.EndSec - c.StartSec) * 0.25));
+                    return start + mid;
+                }
+            }
+        }
+        return null;
+    }
+
+    public double? FindNextCueTime(double videoTimeSec, int syncOffsetMs)
+    {
+        double offsetSec = syncOffsetMs / 1000.0;
+        double effectiveTime = videoTimeSec - offsetSec;
+        for (int i = 0; i < Cues.Count; i++)
+        {
+            var c = Cues[i];
+            if (c.StartSec > effectiveTime + 0.05)
+            {
+                double start = c.StartSec + offsetSec;
+                if (start >= 0)
+                {
+                    double mid = Math.Min(0.35, Math.Max(0, (c.EndSec - c.StartSec) * 0.25));
+                    return start + mid;
+                }
+            }
+        }
+        return null;
+    }
+
+    public double? FindRandomCueTime(double minSec, double maxSec, int syncOffsetMs, Random rng)
+    {
+        double offsetSec = syncOffsetMs / 1000.0;
+        var candidates = new List<SubtitleCue>();
+        foreach (var cue in Cues)
+        {
+            double start = cue.StartSec + offsetSec;
+            if (start >= minSec && start <= maxSec)
+                candidates.Add(cue);
+        }
+        if (candidates.Count == 0)
+        {
+            if (Cues.Count == 0) return null;
+            candidates = Cues;
+        }
+        var chosen = candidates[rng.Next(candidates.Count)];
+        double mid = Math.Min(0.4, Math.Max(0, (chosen.EndSec - chosen.StartSec) * 0.3));
+        return Math.Max(0, chosen.StartSec + offsetSec + mid);
+    }
 }

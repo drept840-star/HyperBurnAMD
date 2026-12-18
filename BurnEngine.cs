@@ -218,6 +218,7 @@ public sealed class BurnEngine
 
         int width = 1920, height = 1080;
         double fps = 24.0;
+        double dar = 0;
         string vCodec = "unknown", pixFmt = "yuv420p";
         string? cPrim = null, cTrc = null, cSpace = null;
         var audioCodecs = new List<string>();
@@ -236,6 +237,8 @@ public sealed class BurnEngine
                     vCodec = codec;
                     if (s.TryGetProperty("width", out var wEl)) width = wEl.GetInt32();
                     if (s.TryGetProperty("height", out var hEl)) height = hEl.GetInt32();
+                    if (s.TryGetProperty("display_aspect_ratio", out var darEl))
+                        dar = ParseAspectRatio(darEl.GetString());
                     if (s.TryGetProperty("pix_fmt", out var pfEl)) pixFmt = pfEl.GetString() ?? "yuv420p";
                     if (s.TryGetProperty("color_primaries", out var cpEl)) cPrim = CleanColorTag(cpEl.GetString());
                     if (s.TryGetProperty("color_transfer", out var trEl)) cTrc = CleanColorTag(trEl.GetString());
@@ -289,6 +292,7 @@ public sealed class BurnEngine
             FilePath = videoPath,
             Width = width,
             Height = height,
+            DisplayAspectRatio = dar > 0.1 ? dar : (height > 0 ? (double)width / height : 16.0 / 9.0),
             Fps = fps,
             DurationSec = duration,
             VideoCodec = vCodec,
@@ -302,22 +306,29 @@ public sealed class BurnEngine
         };
     }
 
-    public async Task<string> BurnPreviewClipAsync(BurnJobConfig cfg, IProgress<string> log, CancellationToken ct)
+    public async Task<string> BurnPreviewClipAsync(
+        BurnJobConfig cfg, IProgress<string> log, CancellationToken ct, double? preferredStartSec = null)
     {
         string workDir = CreateSessionDir(cfg.TempRootDir, "preview");
         string previewOut = Path.Combine(workDir, "HyperBurn_15s_Preview.mkv");
 
         bool isBitmap = cfg.UseEmbeddedSubtitle && cfg.EmbeddedTrack?.IsBitmap == true;
-        double seekSec = Math.Min(Math.Max(0, cfg.Media.DurationSec * 0.12), Math.Max(0, cfg.Media.DurationSec - 16));
+        double maxStart = Math.Max(0, cfg.Media.DurationSec - 16);
+        double seekSec = preferredStartSec.HasValue
+            ? Math.Clamp(preferredStartSec.Value, 0, maxStart)
+            : Math.Min(Math.Max(0, cfg.Media.DurationSec * 0.12), maxStart);
 
         string? subFileName = null;
         if (!isBitmap)
         {
             log.Report("Preparing styled subtitle sample...");
             string masterAss = await SubtitleProcessor.PrepareMasterAssAsync(FfmpegPath, cfg, workDir, ct);
-            double? firstCue = SubtitleProcessor.FindFirstDialogueTimestamp(masterAss, cfg.Style.SyncOffsetMs);
-            if (firstCue.HasValue && firstCue.Value + 15 < cfg.Media.DurationSec)
-                seekSec = Math.Max(0, firstCue.Value - 1.0);
+            if (!preferredStartSec.HasValue)
+            {
+                double? firstCue = SubtitleProcessor.FindFirstDialogueTimestamp(masterAss, cfg.Style.SyncOffsetMs);
+                if (firstCue.HasValue && firstCue.Value + 15 < cfg.Media.DurationSec)
+                    seekSec = Math.Max(0, firstCue.Value - 1.0);
+            }
 
             subFileName = "preview_sub.ass";
             SubtitleProcessor.WriteChunkAss(masterAss, Path.Combine(workDir, subFileName), seekSec, seekSec + 16.0, false, cfg.Style.SyncOffsetMs);
@@ -1315,6 +1326,21 @@ public sealed class BurnEngine
             return val is > 5 and < 240 ? val : fallback;
         }
         return double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double d) && d > 5 ? d : fallback;
+    }
+
+    private static double ParseAspectRatio(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return 0;
+        string[] p = raw.Split(':');
+        if (p.Length == 2 &&
+            double.TryParse(p[0], NumberStyles.Float, CultureInfo.InvariantCulture, out double w) &&
+            double.TryParse(p[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double h) &&
+            w > 0 && h > 0)
+        {
+            double ratio = w / h;
+            return ratio is > 0.2 and < 5.0 ? ratio : 0;
+        }
+        return 0;
     }
 
     private static string? CleanColorTag(string? raw)
