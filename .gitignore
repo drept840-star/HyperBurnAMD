@@ -1,0 +1,22 @@
+# .NET / Visual Studio build outputs
+bin/
+obj/
+dist/
+.vs/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+*.pdb
+
+# Standalone binaries & archives
+*.exe
+*.zip
+
+# IDE / OS junk
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
