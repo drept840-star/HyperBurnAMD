@@ -57,6 +57,38 @@ public sealed class SubtitleStyleOptions
     public int SyncOffsetMs { get; init; }
 }
 
+public sealed class AutoSubSyncInfo
+{
+    public bool IsInstalled { get; init; }
+    public string CliPath { get; init; } = "";
+    public string Version { get; init; } = "";
+    public string SourceLabel { get; init; } = "";
+    public bool HasInstallerRuntime { get; init; }
+    public string InstallerHint { get; init; } = "";
+}
+
+public sealed class AutoSubSyncRequest
+{
+    public string VideoPath { get; init; } = "";
+    public string SubtitlePath { get; init; } = "";
+    public string OutputPath { get; init; } = "";
+    public string Engine { get; init; } = "ffsubsync"; // ffsubsync | alass | autosubsync | lapse
+    public bool UseEmbeddedReference { get; init; }
+    public bool IsExtractedEmbeddedTrack { get; init; }
+    public string? FfmpegPath { get; init; }
+}
+
+public sealed class AutoSubSyncResult
+{
+    public bool Ok { get; init; }
+    public string OutputPath { get; init; } = "";
+    public string ToolUsed { get; init; } = "";
+    public string Message { get; init; } = "";
+    public int ElapsedMs { get; init; }
+    public bool NeedsReview { get; init; }
+    public bool Cancelled { get; init; }
+}
+
 public sealed class BurnJobConfig
 {
     public string VideoPath { get; init; } = "";

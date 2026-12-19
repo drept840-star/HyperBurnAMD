@@ -23,12 +23,14 @@ public partial class MainWindow : Window
     private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
 
     private readonly BurnEngine _engine = new();
+    private readonly AutoSubSyncService _autoSync = new();
     private readonly VideoPreviewPlayer _previewPlayer;
     private readonly DispatcherTimer _seekDebounceTimer;
     private readonly ObservableCollection<WorkerViewModel> _workerRows = new();
     private readonly Random _rng = new();
 
     private GpuHardwareInfo _hwInfo = new();
+    private AutoSubSyncInfo _autoSyncInfo = new();
     private MediaInfo? _currentMedia;
     private string _videoPath = "";
     private string _externalSubPath = "";
@@ -46,6 +48,12 @@ public partial class MainWindow : Window
     private bool _isHoveringPreview;
     private bool _hasUserSeeked;
     private bool _suppressSubReload;
+    private bool _suppressSyncSourceReset;
+    private bool _hasSyncOrigin;
+    private bool _syncOriginWasExternal;
+    private string _syncOriginExternalPath = "";
+    private int _syncOriginEmbeddedTrackIndex = -1;
+    private int _syncOriginOffsetMs;
     private bool _isBusy;
     private bool _isReady;
 
@@ -81,7 +89,9 @@ public partial class MainWindow : Window
         UpdatePreviewStageLayout();
         UpdateLivePreview();
         UpdateDockSummary();
+        UpdateAutoSyncUi();
         _ = InitializeHardwareAsync();
+        _ = InitializeAutoSubSyncAsync();
     }
 
     private void ApplyDarkTitleBar()
@@ -241,6 +251,7 @@ public partial class MainWindow : Window
             _previewSubDoc = null;
             _previewSubError = "";
             _hasUserSeeked = false;
+            ResetSyncOrigin();
         }
 
         _videoPath = path;
@@ -329,6 +340,7 @@ public partial class MainWindow : Window
 
             AppendLog($"Loaded: {Path.GetFileName(path)} ({MediaInfoText.Text})");
             UpdateDockSummary();
+            UpdateAutoSyncUi();
 
             // Load real subtitle cues and land on a scene with dialogue (or ~18% in)
             _previewTimestampSec = Math.Clamp(_currentMedia.DurationSec * 0.18, 0, Math.Max(0, _currentMedia.DurationSec - 1));
@@ -798,6 +810,8 @@ public partial class MainWindow : Window
 
     private void LoadExternalSubtitle(string path)
     {
+        if (!_suppressSyncSourceReset)
+            ResetSyncOrigin();
         _externalSubPath = path;
         SubPathText.Text = path;
         _suppressSubReload = true;
@@ -812,17 +826,26 @@ public partial class MainWindow : Window
             _suppressSubReload = false;
         }
         UpdateDockSummary();
+        UpdateAutoSyncUi();
         _ = ReloadPreviewSubtitleAsync(autoJumpToCue: !_hasUserSeeked);
     }
 
     private void SubSourceCombo_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_isReady) return;
+        if (!_suppressSyncSourceReset)
+            ResetSyncOrigin();
         bool isExt = SubSourceCombo.SelectedItem is not SubtitleSourceOption opt || opt.IsExternal;
         ExternalSubRow.Visibility = isExt ? Visibility.Visible : Visibility.Collapsed;
         UpdateDockSummary();
+        UpdateAutoSyncUi();
         if (!_suppressSubReload)
             _ = ReloadPreviewSubtitleAsync(autoJumpToCue: false);
+    }
+
+    private void JumpToAutoSyncBtn_Click(object sender, RoutedEventArgs e)
+    {
+        NavSubtitles.IsChecked = true;
     }
 
     private void FormatRadio_Changed(object sender, RoutedEventArgs e)
@@ -884,6 +907,390 @@ public partial class MainWindow : Window
         var dlg = new OpenFolderDialog { Title = "Select Fast NVMe / SSD Temp Workspace Folder" };
         if (dlg.ShowDialog() == true)
             TempDirText.Text = dlg.FolderName;
+    }
+
+    // ==================== AUTOSUBSYNC INTEGRATION ====================
+
+    private async Task InitializeAutoSubSyncAsync()
+    {
+        try
+        {
+            _autoSyncInfo = await _autoSync.DetectAsync();
+            if (_autoSyncInfo.IsInstalled)
+                AppendLog($"AutoSubSync ready: v{_autoSyncInfo.Version} ({_autoSyncInfo.SourceLabel})");
+            else
+                AppendLog($"AutoSubSync (assy-cli) not installed. {_autoSyncInfo.InstallerHint}");
+        }
+        catch (Exception ex)
+        {
+            AppendLog($"AutoSubSync detection error: {ex.Message}");
+        }
+        UpdateAutoSyncUi();
+    }
+
+    private void ResetSyncOrigin()
+    {
+        _hasSyncOrigin = false;
+        _syncOriginWasExternal = false;
+        _syncOriginExternalPath = "";
+        _syncOriginEmbeddedTrackIndex = -1;
+        _syncOriginOffsetMs = 0;
+        if (_isReady)
+        {
+            RevertSyncBtn.IsEnabled = false;
+            RevertSyncBtn.Visibility = Visibility.Collapsed;
+        }
+    }
+
+    private void UpdateAutoSyncUi()
+    {
+        if (!_isReady) return;
+
+        if (_autoSyncInfo.IsInstalled)
+        {
+            AutoSyncDot.Fill = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+            AutoSyncBadgeText.Text = string.IsNullOrWhiteSpace(_autoSyncInfo.Version)
+                ? "Ready"
+                : $"v{_autoSyncInfo.Version}";
+            AutoSyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+            AutoSyncBadgeText.ToolTip = _autoSyncInfo.InstallerHint;
+            InstallAutoSyncBtn.Visibility = Visibility.Collapsed;
+
+            if (!_isBusy && (AutoSyncStatusText.Text.StartsWith("Checking", StringComparison.Ordinal) ||
+                             AutoSyncStatusText.Text.StartsWith("Not installed", StringComparison.Ordinal)))
+            {
+                AutoSyncStatusText.Foreground = (Brush)FindResource("TextDim");
+                AutoSyncStatusText.Text = "Syncs against audio or embedded reference track (original file is kept safe).";
+            }
+        }
+        else
+        {
+            AutoSyncDot.Fill = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            AutoSyncBadgeText.Text = "Not Installed";
+            AutoSyncBadgeText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            AutoSyncBadgeText.ToolTip = _autoSyncInfo.InstallerHint;
+            InstallAutoSyncBtn.Visibility = Visibility.Visible;
+            InstallAutoSyncBtn.IsEnabled = !_isBusy;
+
+            if (!_isBusy)
+            {
+                AutoSyncStatusText.Foreground = (Brush)FindResource("TextSecondary");
+                AutoSyncStatusText.Text = string.IsNullOrWhiteSpace(_autoSyncInfo.InstallerHint)
+                    ? "Not installed — click ⬇ Install to set up AutoSubSync (assy-cli)."
+                    : $"Not installed — {_autoSyncInfo.InstallerHint}.";
+            }
+        }
+
+        var embedded = GetSelectedEmbeddedTrack();
+        bool isBitmap = embedded is { IsBitmap: true };
+        bool hasVideo = _currentMedia != null && !string.IsNullOrWhiteSpace(_videoPath) && File.Exists(_videoPath);
+        bool hasSub = HasSubtitleSourceConfigured() || _hasSyncOrigin;
+        bool canSync = _autoSyncInfo.IsInstalled && hasVideo && hasSub && !isBitmap && !_isBusy;
+
+        AutoSyncBtn.IsEnabled = canSync;
+        SyncPreferEmbeddedCheck.IsEnabled = !_isBusy && (embedded == null || (_hasSyncOrigin && _syncOriginWasExternal));
+
+        if (isBitmap && _autoSyncInfo.IsInstalled && !_isBusy)
+        {
+            AutoSyncBtn.ToolTip = "Bitmap subtitles (PGS / DVD / DVB / XSUB) cannot be auto-synced — select a text subtitle.";
+        }
+        else
+        {
+            AutoSyncBtn.ToolTip = "Automatically align subtitle timing against the loaded video using AutoSubSync";
+        }
+
+        RevertSyncBtn.Visibility = _hasSyncOrigin ? Visibility.Visible : Visibility.Collapsed;
+        RevertSyncBtn.IsEnabled = _hasSyncOrigin && !_isBusy;
+    }
+
+    private async void InstallAutoSyncBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy) return;
+        SetBusy(true);
+        _activeCts = new CancellationTokenSource();
+        AutoSyncProgressBar.Visibility = Visibility.Visible;
+        AutoSyncBtn.Visibility = Visibility.Collapsed;
+        CancelAutoSyncBtn.Visibility = Visibility.Visible;
+        CancelAutoSyncBtn.IsEnabled = true;
+        TaskbarProgress.ProgressState = TaskbarItemProgressState.Indeterminate;
+        AutoSyncStatusText.Foreground = (Brush)FindResource("TextSecondary");
+        AutoSyncStatusText.Text = "Starting AutoSubSync installation...";
+
+        var progress = new Progress<(string status, string? logLine)>(p =>
+        {
+            AutoSyncStatusText.Text = p.status;
+            if (!string.IsNullOrWhiteSpace(p.logLine))
+                AppendLog(p.logLine);
+        });
+
+        try
+        {
+            _autoSyncInfo = await _autoSync.InstallAsync(progress, _activeCts.Token);
+            AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+            AutoSyncStatusText.Text = $"✓ AutoSubSync v{_autoSyncInfo.Version} installed & ready!";
+        }
+        catch (OperationCanceledException)
+        {
+            AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            AutoSyncStatusText.Text = "Installation cancelled.";
+            AppendLog("AutoSubSync installation cancelled.");
+        }
+        catch (Exception ex)
+        {
+            AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            AutoSyncStatusText.Text = $"Install failed: {ex.Message.Split('\n')[0]}";
+            AppendLog($"AutoSubSync install error: {ex.Message}");
+            MessageBox.Show(ex.Message, "AutoSubSync Install Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            TaskbarProgress.ProgressState = TaskbarItemProgressState.None;
+            AutoSyncProgressBar.Visibility = Visibility.Collapsed;
+            CancelAutoSyncBtn.Visibility = Visibility.Collapsed;
+            AutoSyncBtn.Visibility = Visibility.Visible;
+            SetBusy(false);
+            UpdateAutoSyncUi();
+        }
+    }
+
+    private async void AutoSyncBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy) return;
+        if (!_autoSyncInfo.IsInstalled)
+        {
+            MessageBox.Show("Click '⬇ Install' in the Auto-Sync card first to install AutoSubSync (assy-cli).",
+                "AutoSubSync Missing", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (_currentMedia == null || string.IsNullOrWhiteSpace(_videoPath) || !File.Exists(_videoPath))
+        {
+            MessageBox.Show("Please load a video file first.", "No Video Loaded", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        // Snapshot the original subtitle once so repeated runs across different engines always start clean.
+        var currentEmbedded = GetSelectedEmbeddedTrack();
+        bool origWasExternal = _hasSyncOrigin ? _syncOriginWasExternal : currentEmbedded == null;
+        string origExternalPath = _hasSyncOrigin ? _syncOriginExternalPath : _externalSubPath;
+        int origEmbeddedIdx = _hasSyncOrigin ? _syncOriginEmbeddedTrackIndex : (currentEmbedded?.TrackIndex ?? -1);
+        int origOffsetMs = _hasSyncOrigin ? _syncOriginOffsetMs : GetSyncOffsetMs();
+
+        SubtitleTrackInfo? origEmbeddedTrack = null;
+        if (origWasExternal)
+        {
+            if (string.IsNullOrWhiteSpace(origExternalPath) || !File.Exists(origExternalPath))
+            {
+                MessageBox.Show("Please select a valid external subtitle file (.srt / .ass / .vtt) first.",
+                    "No Subtitle Selected", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+        else
+        {
+            origEmbeddedTrack = _currentMedia.SubtitleTracks.FirstOrDefault(t => t.TrackIndex == origEmbeddedIdx);
+            if (origEmbeddedTrack == null)
+            {
+                MessageBox.Show("Could not find the selected embedded subtitle track.",
+                    "Subtitle Track Missing", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+            if (origEmbeddedTrack.IsBitmap)
+            {
+                MessageBox.Show("Bitmap subtitle tracks (PGS / DVD / DVB / XSUB) cannot be auto-synced. Select a text subtitle instead.",
+                    "Unsupported Subtitle Format", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+            if (!_hwInfo.HasFfmpeg)
+            {
+                MessageBox.Show("FFmpeg is required to extract embedded subtitles before syncing. Click '⬇ Install FFmpeg' first.",
+                    "FFmpeg Missing", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+        }
+
+        string engine = (SyncEngineCombo.SelectedItem as ComboBoxItem)?.Tag?.ToString() ?? "ffsubsync";
+        bool preferEmbedded = origWasExternal && SyncPreferEmbeddedCheck.IsChecked == true;
+
+        SetBusy(true);
+        _activeCts = new CancellationTokenSource();
+        AutoSyncProgressBar.Visibility = Visibility.Visible;
+        AutoSyncBtn.Visibility = Visibility.Collapsed;
+        CancelAutoSyncBtn.Visibility = Visibility.Visible;
+        CancelAutoSyncBtn.IsEnabled = true;
+        TaskbarProgress.ProgressState = TaskbarItemProgressState.Indeterminate;
+        AutoSyncStatusText.Foreground = (Brush)FindResource("TextSecondary");
+        AutoSyncStatusText.Text = $"Preparing {engine} sync...";
+        DockSummarySub.Text = $"Auto-syncing subtitles with {engine}...";
+
+        string? extractTempDir = null;
+        var progress = new Progress<(string status, string? logLine)>(p =>
+        {
+            AutoSyncStatusText.Text = p.status;
+            if (!string.IsNullOrWhiteSpace(p.logLine))
+                AppendLog(p.logLine);
+        });
+
+        try
+        {
+            string sourceSubForCli = origExternalPath;
+            bool isExtractedEmbedded = false;
+
+            if (!origWasExternal && origEmbeddedTrack != null)
+            {
+                extractTempDir = Path.Combine(Path.GetTempPath(), "HyperBurnAMD", $"assy_ext_{Guid.NewGuid().ToString("N")[..8]}");
+                AutoSyncStatusText.Text = $"Extracting embedded track #{origEmbeddedTrack.TrackIndex + 1}...";
+                sourceSubForCli = await AutoSubSyncService.ExtractEmbeddedSubtitleForSyncAsync(
+                    _hwInfo.FfmpegPath, _videoPath, origEmbeddedTrack, extractTempDir, _activeCts.Token);
+                isExtractedEmbedded = true;
+                AppendLog($"Extracted embedded track #{origEmbeddedTrack.TrackIndex + 1} ({origEmbeddedTrack.Language}) for audio sync.");
+            }
+
+            string outputSubPath = AutoSubSyncService.BuildSyncedOutputPath(
+                _videoPath, sourceSubForCli, engine, isExtractedEmbedded, origEmbeddedTrack);
+
+            var request = new AutoSubSyncRequest
+            {
+                VideoPath = _videoPath,
+                SubtitlePath = sourceSubForCli,
+                OutputPath = outputSubPath,
+                Engine = engine,
+                UseEmbeddedReference = preferEmbedded,
+                IsExtractedEmbeddedTrack = isExtractedEmbedded,
+                FfmpegPath = _hwInfo.FfmpegPath
+            };
+
+            var result = await _autoSync.SyncAsync(_autoSyncInfo, request, progress, _activeCts.Token);
+            if (!result.Ok)
+            {
+                AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+                AutoSyncStatusText.Text = $"Sync failed ({result.ToolUsed}): {result.Message.Split('\n')[0]}";
+                AppendLog($"AutoSubSync failed ({result.ToolUsed}): {result.Message}");
+                MessageBox.Show($"AutoSubSync ({result.ToolUsed}) could not synchronize this subtitle:\n\n{result.Message}",
+                    "Auto-Sync Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+                return;
+            }
+
+            // Commit original snapshot only after a successful sync so Revert works cleanly.
+            _hasSyncOrigin = true;
+            _syncOriginWasExternal = origWasExternal;
+            _syncOriginExternalPath = origExternalPath;
+            _syncOriginEmbeddedTrackIndex = origEmbeddedIdx;
+            _syncOriginOffsetMs = origOffsetMs;
+
+            _suppressSyncSourceReset = true;
+            _suppressSubReload = true;
+            try
+            {
+                _externalSubPath = result.OutputPath;
+                SubPathText.Text = result.OutputPath;
+                if (SubSourceCombo.Items.Count > 0)
+                    SubSourceCombo.SelectedIndex = 0;
+                ExternalSubRow.Visibility = Visibility.Visible;
+                SyncOffsetBox.Text = "0";
+            }
+            finally
+            {
+                _suppressSubReload = false;
+                _suppressSyncSourceReset = false;
+            }
+
+            await ReloadPreviewSubtitleAsync(autoJumpToCue: false);
+
+            string secs = (result.ElapsedMs / 1000.0).ToString("0.1", CultureInfo.InvariantCulture);
+            if (result.NeedsReview)
+            {
+                AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+                AutoSyncStatusText.Text = $"⚠ Synced ({result.ToolUsed}, {secs}s) — needs review! Check preview or try another engine.";
+                AppendLog($"AutoSubSync WARNING (needs review): {result.OutputPath} ({result.ToolUsed}, {secs}s)");
+            }
+            else
+            {
+                AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+                AutoSyncStatusText.Text = $"✓ Synced with {result.ToolUsed} in {secs}s → {Path.GetFileName(result.OutputPath)}";
+                AppendLog($"AutoSubSync complete: {result.OutputPath} ({result.ToolUsed}, {secs}s)");
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            AutoSyncStatusText.Text = "Auto-sync cancelled.";
+            AppendLog("AutoSubSync cancelled by user.");
+        }
+        catch (Exception ex)
+        {
+            AutoSyncStatusText.Foreground = new SolidColorBrush(Color.FromRgb(245, 158, 11));
+            AutoSyncStatusText.Text = $"Sync error: {ex.Message.Split('\n')[0]}";
+            AppendLog($"AutoSubSync error: {ex.Message}");
+            MessageBox.Show(ex.Message, "Auto-Sync Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            if (!string.IsNullOrEmpty(extractTempDir))
+                try { if (Directory.Exists(extractTempDir)) Directory.Delete(extractTempDir, recursive: true); } catch { }
+
+            TaskbarProgress.ProgressState = TaskbarItemProgressState.None;
+            AutoSyncProgressBar.Visibility = Visibility.Collapsed;
+            CancelAutoSyncBtn.Visibility = Visibility.Collapsed;
+            AutoSyncBtn.Visibility = Visibility.Visible;
+            SetBusy(false);
+            UpdateDockSummary();
+            UpdateAutoSyncUi();
+        }
+    }
+
+    private void CancelAutoSyncBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_isBusy) return;
+        AutoSyncStatusText.Text = "Cancelling AutoSubSync...";
+        _activeCts?.Cancel();
+        _autoSync.CancelAllProcesses();
+    }
+
+    private async void RevertSyncBtn_Click(object sender, RoutedEventArgs e)
+    {
+        if (_isBusy || !_hasSyncOrigin) return;
+
+        bool wasExt = _syncOriginWasExternal;
+        string origExtPath = _syncOriginExternalPath;
+        int origEmbIdx = _syncOriginEmbeddedTrackIndex;
+        int origOffset = _syncOriginOffsetMs;
+
+        _suppressSyncSourceReset = true;
+        _suppressSubReload = true;
+        try
+        {
+            if (wasExt)
+            {
+                _externalSubPath = origExtPath;
+                SubPathText.Text = origExtPath;
+                if (SubSourceCombo.Items.Count > 0)
+                    SubSourceCombo.SelectedIndex = 0;
+                ExternalSubRow.Visibility = Visibility.Visible;
+            }
+            else if (SubSourceCombo.ItemsSource is IEnumerable<SubtitleSourceOption> opts)
+            {
+                var match = opts.FirstOrDefault(o => !o.IsExternal && o.EmbeddedTrack?.TrackIndex == origEmbIdx);
+                if (match != null)
+                {
+                    SubSourceCombo.SelectedItem = match;
+                    ExternalSubRow.Visibility = Visibility.Collapsed;
+                }
+            }
+            SyncOffsetBox.Text = origOffset.ToString(CultureInfo.InvariantCulture);
+        }
+        finally
+        {
+            _suppressSubReload = false;
+            _suppressSyncSourceReset = false;
+        }
+
+        ResetSyncOrigin();
+        AutoSyncStatusText.Foreground = (Brush)FindResource("TextDim");
+        AutoSyncStatusText.Text = "Reverted to original subtitle and timing offset.";
+        AppendLog("Reverted AutoSubSync changes to original subtitle.");
+        UpdateDockSummary();
+        UpdateAutoSyncUi();
+        await ReloadPreviewSubtitleAsync(autoJumpToCue: false);
     }
 
     // ==================== LIVE SUBTITLE STUDIO ====================
@@ -1468,6 +1875,16 @@ public partial class MainWindow : Window
         PresetTvUsbRadio.IsEnabled = !busy;
         PresetBalancedRadio.IsEnabled = !busy;
         PresetCinemaRadio.IsEnabled = !busy;
+        BrowseSubBtn.IsEnabled = !busy;
+        SubSourceCombo.IsEnabled = !busy;
+        JumpToAutoSyncBtn.IsEnabled = !busy;
+        SyncEngineCombo.IsEnabled = !busy;
+        SyncPreferEmbeddedCheck.IsEnabled = !busy;
+        InstallAutoSyncBtn.IsEnabled = !busy;
+        AutoSyncBtn.IsEnabled = !busy;
+        RevertSyncBtn.IsEnabled = !busy && _hasSyncOrigin;
+        if (!busy)
+            UpdateAutoSyncUi();
     }
 
     private void AppendLog(string message)
@@ -1481,8 +1898,8 @@ public partial class MainWindow : Window
     {
         if (_isBusy)
         {
-            var res = MessageBox.Show("A burn job is currently running. Stop all AMD workers and exit?",
-                "Cancel Active Burn?", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            var res = MessageBox.Show("A job is currently running. Stop active processes and exit?",
+                "Cancel Active Job?", MessageBoxButton.YesNo, MessageBoxImage.Question);
             if (res != MessageBoxResult.Yes)
             {
                 e.Cancel = true;
@@ -1490,6 +1907,7 @@ public partial class MainWindow : Window
             }
             _activeCts?.Cancel();
             _engine.CancelAllProcesses();
+            _autoSync.CancelAllProcesses();
         }
         _seekDebounceTimer.Stop();
         _subLoadCts?.Cancel();

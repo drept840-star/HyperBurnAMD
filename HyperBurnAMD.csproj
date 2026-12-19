@@ -7,7 +7,7 @@
     <UseWPF>true</UseWPF>
     <AssemblyName>HyperBurnAMD</AssemblyName>
     <RootNamespace>HyperBurnAMD</RootNamespace>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Product>HyperBurn AMD</Product>
     <Description>Ultra-Fast Parallel AMD VCN Subtitle Burner for Windows</Description>
   </PropertyGroup>

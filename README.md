@@ -20,6 +20,7 @@ HyperBurn AMD splits long videos on keyframes, burns styled subtitles across mul
   - Supports external subtitles (`.srt`, `.ass`, `.ssa`, `.vtt`) with automatic same-folder matching, plus embedded text and bitmap (PGS/DVD/DVB/XSUB) subtitle tracks.
   - Automatic encoding detection (UTF-8/UTF-16 BOM, strict UTF-8, and native Windows ANSI fallback for accented/diacritic characters).
   - Customize font family, size, bold, color swatches or hex, outline/box/shadow/original `.ASS`, placement, vertical margin, and millisecond sync offset.
+  - **AutoSubSync Integration**: One-click install & run [AutoSubSync](https://github.com/denizsafak/AutoSubSync) (`assy-cli`, GPL-3.0 external tool) directly in Subtitle Studio with `ffsubsync`, `alass`, `autosubsync`, and `lapse` engines, optional embedded-subtitle reference matching, embedded text track audio sync, non-destructive `.synced` output, and one-click Revert.
   - Generate a **15-second real test clip** before committing to a full movie encode.
 - **Smart Local Remux & Direct DMA USB Transfer**:
   - Remuxes locally on fast SSD first with direct lossless audio copy (preserving chapters, metadata, and fixing AMF VUI color metadata).
@@ -68,6 +69,12 @@ dotnet publish HyperBurnAMD.csproj -c Release -r win-x64 --self-contained true `
 ```
 
 The standalone executable will be output to `dist\HyperBurnAMD.exe`.
+
+---
+
+## Credits
+
+- Huge thanks to [Deniz Şafak (@denizsafak)](https://github.com/denizsafak) for creating [AutoSubSync](https://github.com/denizsafak/AutoSubSync) (`assy-cli`, GPL-3.0), which powers the automatic subtitle synchronization integration as an optional external tool (along with the underlying sync engines `ffsubsync`, `alass`, `autosubsync`, and `lapse`).
 
 ---
 

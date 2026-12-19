@@ -140,7 +140,12 @@
                     <Border Grid.Column="0" Background="{StaticResource BgSurface}" BorderBrush="{StaticResource BorderHairline}"
                             BorderThickness="1" CornerRadius="12" Padding="20">
                         <StackPanel VerticalAlignment="Center">
-                            <TextBlock Text="SUBTITLE &amp; EXPORT" FontSize="11" FontWeight="Bold" Foreground="{StaticResource CyanGlow}" Margin="0,0,0,14"/>
+                            <Grid Margin="0,0,0,14">
+                                <TextBlock Text="SUBTITLE &amp; EXPORT" FontSize="11" FontWeight="Bold" Foreground="{StaticResource CyanGlow}" VerticalAlignment="Center"/>
+                                <Button x:Name="JumpToAutoSyncBtn" Content="⚡ Auto-Sync in Studio →" Style="{StaticResource GhostButton}"
+                                        Padding="9,4" FontSize="11" HorizontalAlignment="Right" Click="JumpToAutoSyncBtn_Click"
+                                        ToolTip="Open Subtitle Studio to automatically sync subtitle timing with AutoSubSync"/>
+                            </Grid>
 
                             <TextBlock Text="Subtitle Source" FontSize="12" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
                             <ComboBox x:Name="SubSourceCombo" Margin="0,0,0,12" SelectionChanged="SubSourceCombo_SelectionChanged">
@@ -477,8 +482,68 @@
                                          FontFamily="Consolas" TextChanged="ColorCustomBox_TextChanged"/>
                             </Grid>
 
-                            <!-- Sync Timing Nudge -->
-                            <TextBlock Text="Timing Sync Offset (ms)" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
+                            <!-- AutoSubSync Integration Card -->
+                            <Border Background="#131926" BorderBrush="#232D42" BorderThickness="1" CornerRadius="9" Padding="12,11" Margin="0,0,0,14">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,8">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="AUTO-SYNC" FontSize="10.5" FontWeight="Bold" Foreground="{StaticResource CyanGlow}"/>
+                                            <TextBlock Text="  ·  AUTOSUBSYNC" FontSize="9.5" FontWeight="SemiBold" Foreground="{StaticResource TextDim}" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+                                            <Ellipse x:Name="AutoSyncDot" Width="7" Height="7" Fill="{StaticResource AmberWarn}" Margin="0,0,6,0" VerticalAlignment="Center"/>
+                                            <TextBlock x:Name="AutoSyncBadgeText" Text="Checking..." FontSize="10.5" FontWeight="SemiBold" Foreground="{StaticResource TextSecondary}"/>
+                                        </StackPanel>
+                                    </Grid>
+
+                                    <Grid Margin="0,0,0,8">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="8"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <ComboBox x:Name="SyncEngineCombo" Grid.Column="0" SelectedIndex="0" FontSize="11.5"
+                                                  ToolTip="Choose AutoSubSync alignment engine">
+                                            <ComboBoxItem Content="ffsubsync  (Audio VAD · Best general)" Tag="ffsubsync"/>
+                                            <ComboBoxItem Content="alass  (Fast · Audio or Ref Sub)" Tag="alass"/>
+                                            <ComboBoxItem Content="autosubsync  (ML Speech Match)" Tag="autosubsync"/>
+                                            <ComboBoxItem Content="lapse  (C++ · Drift &amp; Cuts)" Tag="lapse"/>
+                                        </ComboBox>
+                                        <Button x:Name="InstallAutoSyncBtn" Grid.Column="2" Content="⬇ Install" Style="{StaticResource GhostButton}"
+                                                Padding="11,6" FontSize="11.5" Visibility="Collapsed" Click="InstallAutoSyncBtn_Click"
+                                                ToolTip="Install AutoSubSync (assy-cli) into an isolated local venv"/>
+                                    </Grid>
+
+                                    <CheckBox x:Name="SyncPreferEmbeddedCheck" Style="{StaticResource ToggleSwitch}"
+                                              Content="Prefer embedded subtitle as reference" FontSize="11.5" Margin="0,0,0,9"
+                                              ToolTip="When syncing an external subtitle, match an embedded subtitle track in the video if available (ignored when syncing an embedded track)"/>
+
+                                    <Grid>
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*"/>
+                                            <ColumnDefinition Width="6"/>
+                                            <ColumnDefinition Width="Auto"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Button x:Name="AutoSyncBtn" Grid.Column="0" Content="⚡ Auto-Sync Subtitles" Style="{StaticResource GhostButton}"
+                                                Padding="10,7" FontSize="12" Click="AutoSyncBtn_Click"
+                                                ToolTip="Automatically align subtitle timing against the loaded video using AutoSubSync"/>
+                                        <Button x:Name="CancelAutoSyncBtn" Grid.Column="0" Content="⏹ Cancel Sync" Style="{StaticResource GhostButton}"
+                                                Padding="10,7" FontSize="12" Visibility="Collapsed" Click="CancelAutoSyncBtn_Click"/>
+                                        <Button x:Name="RevertSyncBtn" Grid.Column="2" Content="↺ Revert" Style="{StaticResource GhostButton}"
+                                                Padding="10,7" FontSize="11.5" IsEnabled="False" Visibility="Collapsed" Click="RevertSyncBtn_Click"
+                                                ToolTip="Restore the original subtitle and timing offset from before Auto-Sync"/>
+                                    </Grid>
+
+                                    <ProgressBar x:Name="AutoSyncProgressBar" IsIndeterminate="True" Height="4" Margin="0,8,0,0"
+                                                 Visibility="Collapsed" Foreground="{StaticResource CyanProgressGradient}"/>
+
+                                    <TextBlock x:Name="AutoSyncStatusText" Text="Checking for AutoSubSync (assy-cli)..."
+                                               FontSize="11" Foreground="{StaticResource TextDim}" Margin="0,7,0,0" TextWrapping="Wrap"/>
+                                </StackPanel>
+                            </Border>
+
+                            <!-- Manual Sync Timing Nudge -->
+                            <TextBlock Text="Manual Timing Offset (ms)" FontSize="11.5" Foreground="{StaticResource TextSecondary}" Margin="0,0,0,6"/>
                             <Grid>
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto"/>
